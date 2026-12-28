@@ -1,0 +1,47 @@
+import random, sys
+R = random.Random(int(sys.argv[1])); T = ["u8", "u16", "u32", "s8", "s16", "s32"]
+print("typedef unsigned char u8; typedef unsigned short u16; typedef unsigned long u32; typedef signed char s8; typedef short s16; typedef long s32;")
+print("u8 ab[64]; u16 aw[64]; u32 al[64]; struct S { u8 a; s16 b; u8 c; u32 d; s8 e; u8 f; } st[16];")
+G = [(f"g{i}", R.choice(T)) for i in range(8)]
+for n, t in G: print(f"{R.choice(['', 'volatile '])}{t} {n};")
+K = [0, 1, 2, 3, 7, 8, 15, 16, 31, 100, 127, 128, 255, 256, 300, 511, 1000, 4660, 32767, 32768, 65280, 65535, 65536, 100000, 0x12345678, 0xffff0000, 0xff00ff]
+def e(v, d):
+    c = R.randrange(12) if d > 0 else R.randrange(3)
+    if c == 0: return f"{R.choice(K)}u"
+    if c < 3: return R.choice(v)
+    a, b = e(v, d-1), e(v, d-1)
+    if c < 6: return f"({a} {R.choice('+-&|^')} {b})"
+    if c == 6: return f"((u32){a} {R.choice(['<<', '>>'])} {R.choice([1,2,3,4,7,8,12,15])})"
+    if c == 7: return f"(({R.choice(T)}){a})"
+    if c == 8: return R.choice([f"ab[{a} & 63]", f"aw[{a} & 63]", f"al[{a} & 63]", f"st[{a} & 15].{R.choice('abcdef')}"])
+    if c == 9: return f"({a} {R.choice(['<', '>', '==', '!=', '<=', '>='])} {b})"
+    if c == 10: return f"({a} {R.choice(['*', '/ 10 +', '% 10 +', '/ 7 +', '* 40 +'])} {b})" if R.random() < .6 else f"({a} ? {b} : {e(v, d-1)})"
+    k = R.choice(["", "+1", "+2"]); i = f"({a} & 31)"
+    return R.choice([f"(ab[{i}] << 8 | ab[{i}+1])", f"(ab[{i}+1] << 8 | ab[{i}])", f"(~{a})", f"(-{a})"])
+def lv(v): return R.choice([R.choice(v)] * 3 + [f"ab[{e(v,1)} & 63]", f"aw[{e(v,1)} & 63]", f"al[{e(v,1)} & 63]", f"st[{e(v,1)} & 15].{R.choice('abcdef')}"])
+def s(v, d, ind, loops):
+    p = "  " * ind; c = R.randrange(10)
+    if c < 6 or d == 0: print(f"{p}{lv(v)} {R.choice(['=', '=', '+=', '-=', '^=', '|=', '&='])} {e(v, 2)};"); return
+    if c < 8:
+        print(f"{p}if ({e(v, 2)}) {{"); [s(v, d-1, ind+1, loops) for _ in range(R.randint(1, 3))]
+        if R.random() < .4: print(f"{p}}} else {{"); s(v, d-1, ind+1, loops)
+        print(p + "}"); return
+    if loops >= 2: return
+    i = f"i{loops}"; n = R.choice([1, 2, 5, 16, 32, 60])
+    print(f"{p}for ({R.choice(['int', 'u16', 's16', 's32', 'u8'])} {i} = {R.choice([f'0; {i} < {n}; {i}++', f'{n}; {i} > 0; {i}--'])}) {{")
+    if R.random() < .5:
+        a = R.choice(["ab", "aw", "al"]); print(f"{p}  {a}[{i}] {R.choice(['=', '+='])} {R.choice([e(v, 1), a + f'[{i}+1]', f'{R.choice(K)}u'])};")
+    [s(v + [i] if False else v, d-1, ind+1, loops+1) for _ in range(R.randint(1, 4))]; print(p + "}")
+fs = 6
+for f in range(fs):
+    L = [(f"v{i}", R.choice(T)) for i in range(R.randint(3, 7))]
+    print(f"static {R.choice(['', '__attribute__((noinline)) '])}u32 f{f}(u32 p, u8 q, u16 r)\n{{")
+    for i, (n, t) in enumerate(L): print(f"  {t} {n} = {R.choice(['p', 'q', 'r', R.choice(K)])};")
+    v = [n for n, _ in L] + ["p", "q", "r"] + [n for n, _ in G]
+    for _ in range(R.randint(5, 14)): s(v, 3, 1, 0)
+    print("  return " + " + ".join(f"(u32){n} * {2*i+3}u" for i, n in enumerate(v)) + ";\n}")
+print("static u32 sum(void) { u32 h = 0; for (int i = 0; i < 64; i++) h = (h << 5 | h >> 27) ^ ab[i] ^ aw[i] ^ al[i]; for (int i = 0; i < 16; i++) h = (h << 5 | h >> 27) + st[i].a + st[i].b + st[i].c + st[i].d + st[i].e + st[i].f; return h; }")
+for f in range(fs):
+    print(f"u32 b_f{f}(void) {{ for (int i = 0; i < 64; i++) {{ ab[i] = i * 37 + 11; aw[i] = i * 1237; al[i] = i * 0x1234567; }} for (int i = 0; i < 16; i++) {{ st[i].a = i * 7; st[i].b = i * -911; st[i].c = 200 - i; st[i].d = i * 99991; st[i].e = -i; st[i].f = i; }}")
+    for i, (n, t) in enumerate(G): print(f"  {n} = {i * 7919 + 77}u;")
+    print(f"  u32 h = 0; for (int k = 0; k < 6; k++) h = h * 31 + f{f}(k * 0x1020304 + 9, k * 51, k * 13001); return h ^ sum(); }}")

@@ -1,0 +1,10 @@
+# Made by build.sh and the scripts in bench
+/build/
+/downloads/
+/logs/
+/src/
+/toolchain/
+/bench/out*/
+__pycache__/
+# Dumps of GCC (-fdump-rtl-*)
+*.[0-9][0-9][0-9]r.*

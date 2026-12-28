@@ -1,0 +1,14 @@
+The 68000 and 68010 cannot access words or longs at odd addresses, but the
+Linux target tells GCC that every CPU can. Keep that only for the 68020 and up.
+
+--- a/gcc/config/m68k/linux.h
++++ b/gcc/config/m68k/linux.h
+@@ -28,7 +28,7 @@
+ /* for 68k machines this only needs to be TRUE for the 68000 */
+ 
+ #undef STRICT_ALIGNMENT
+-#define STRICT_ALIGNMENT 0
++#define STRICT_ALIGNMENT (TARGET_STRICT_ALIGNMENT && !TARGET_68020)
+ #undef M68K_HONOR_TARGET_STRICT_ALIGNMENT
+ #define M68K_HONOR_TARGET_STRICT_ALIGNMENT 0
+ 

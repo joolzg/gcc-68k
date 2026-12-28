@@ -1,0 +1,29 @@
+After dbpl and dbmi the branch tested the wrong condition, and a long counter
+above 0x7fffffff ended the loop early.
+
+diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
+--- a/gcc/config/m68k/m68k.cc	2026-12-28 21:03:22.183200679 +0100
++++ b/gcc/config/m68k/m68k.cc	2026-12-28 21:03:22.206462378 +0100
+@@ -1787,11 +1787,11 @@
+ 	break;
+ 
+       case PLUS:
+-	output_asm_insn ("dbpl %0,%l1\n\tjle %l2", operands);
++	output_asm_insn ("dbpl %0,%l1\n\tjpl %l2", operands);
+ 	break;
+ 
+       case MINUS:
+-	output_asm_insn ("dbmi %0,%l1\n\tjle %l2", operands);
++	output_asm_insn ("dbmi %0,%l1\n\tjmi %l2", operands);
+ 	break;
+ 
+       default:
+@@ -1803,7 +1803,7 @@
+   switch (GET_MODE (operands[0]))
+     {
+       case E_SImode:
+-        output_asm_insn ("clr%.w %0\n\tsubq%.l #1,%0\n\tjpl %l1", operands);
++        output_asm_insn ("clr%.w %0\n\tsubq%.l #1,%0\n\tjcc %l1", operands);
+         break;
+ 
+       case E_HImode:

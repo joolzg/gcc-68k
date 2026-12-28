@@ -1,0 +1,36 @@
+# GCC for the Atari ST
+
+Builds `m68k-linux-gnu-gcc` 16.2.0 (C and C++) with optimizations for the 68000, for programs without a libc
+(`-nostdlib`). There is no libc or libstdc++ to link with, only libgcc.
+
+    ./build.sh                      # installs in toolchain/, continues where it stopped
+    export PATH="$PWD/toolchain/bin:$PATH"
+
+It downloads the sources, checks them and applies `patches/`:
+
+| Patch | What it does |
+|---|---|
+| 01, 02 | Strict alignment, and allow the 68000 for this target |
+| 03 | Bug in GCC: wrong condition after `dbpl` and `dbmi`, a loop could go on forever |
+| 04 | The optimizations for the 68000 |
+| 05 | Bug in GCC: a byte load became a 32 bit load, also at odd addresses |
+
+## Changing the compiler
+
+Edit `src/gcc-16.2.0`, compile it with `bench/rebuild.sh`, and put the changes in `patches/` afterwards: `src/` is not in git.
+
+The scripts in `bench/` compare compilers on an emulated 68000. They use Musashi and the C code of the games in
+`~/Projects/AtariSt`, or in the folder in the variable `ST`.
+
+Run `bench.sh` first, it makes the emulator for the others.
+
+| Script | What it does |
+|---|---|
+| `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
+| `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
+| `torture.sh gcc file flags` | The execute tests of GCC |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler |
+| `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
+
+To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.
+Some tests of GCC fail with it as well, so look at the difference between the two.

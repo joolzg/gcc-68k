@@ -1,0 +1,15 @@
+Build the libraries for the 68000 only, instead of for all CPUs with an MMU.
+
+--- a/gcc/config/m68k/t-linux
++++ b/gcc/config/m68k/t-linux
+@@ -16,8 +16,8 @@
+ # along with GCC; see the file COPYING3.  If not see
+ # <http://www.gnu.org/licenses/>.
+ 
+-# Only include multilibs for 680x0 and ColdFire CPUs with an MMU.
+-M68K_MLIB_CPU += && ((CPU ~ "^m680") || (CPU ~ "^mcf")) && (FLAGS ~ "FL_MMU")
++# Code for the 68000 runs on every 680x0, so that is the only library.
++M68K_MLIB_CPU += && (CPU == "m68000")
+ 
+ ifeq ($(M68K_ARCH),m68k)
+ MULTIARCH_DIRNAME = $(call if_multiarch,m68k-linux-gnu)
