@@ -5,6 +5,10 @@ print("u8 ab[64]; u16 aw[64]; u32 al[64]; struct S { u8 a; s16 b; u8 c; u32 d; s
 G = [(f"g{i}", R.choice(T)) for i in range(8)]
 for n, t in G: print(f"{R.choice(['', 'volatile '])}{t} {n};")
 K = [0, 1, 2, 3, 7, 8, 15, 16, 31, 100, 127, 128, 255, 256, 300, 511, 1000, 4660, 32767, 32768, 65280, 65535, 65536, 100000, 0x12345678, 0xffff0000, 0xff00ff]
+H = []  # local functions with arguments of all kinds.  C has no order for a call in an expression, so it is a statement
+def call(v, d):
+    n, ps = R.choice(H)
+    return f"{n}(" + ", ".join(f"{t[:-2].replace('u8', 'ab').replace('u16', 'aw')} + ({e(v, 0)} & 31)" if t.endswith(" *") else e(v, d-1) for t in ps) + ")"
 def e(v, d):
     c = R.randrange(12) if d > 0 else R.randrange(3)
     if c == 0: return f"{R.choice(K)}u"
@@ -21,6 +25,7 @@ def e(v, d):
 def lv(v): return R.choice([R.choice(v)] * 3 + [f"ab[{e(v,1)} & 63]", f"aw[{e(v,1)} & 63]", f"al[{e(v,1)} & 63]", f"st[{e(v,1)} & 15].{R.choice('abcdef')}"])
 def s(v, d, ind, loops):
     p = "  " * ind; c = R.randrange(10)
+    if H and R.random() < .25: print(f"{p}{{ {R.choice(T)} t = {call(v, 2)}; {R.choice(v)} {R.choice(['=', '+=', '^='])} t; }}"); return
     if c < 6 or d == 0: print(f"{p}{lv(v)} {R.choice(['=', '=', '+=', '-=', '^=', '|=', '&='])} {e(v, 2)};"); return
     if c < 8:
         print(f"{p}if ({e(v, 2)}) {{"); [s(v, d-1, ind+1, loops) for _ in range(R.randint(1, 3))]
@@ -32,6 +37,18 @@ def s(v, d, ind, loops):
     if R.random() < .5:
         a = R.choice(["ab", "aw", "al"]); print(f"{p}  {a}[{i}] {R.choice(['=', '+='])} {R.choice([e(v, 1), a + f'[{i}+1]', f'{R.choice(K)}u'])};")
     [s(v + [i] if False else v, d-1, ind+1, loops+1) for _ in range(R.randint(1, 4))]; print(p + "}")
+for f in range(9):
+    ps = [R.choice(T + ["u8 *", "u16 *"]) for _ in range(R.randint(1, 6))]
+    rt = R.choice(T); regs = R.random() < .4; attr = "__attribute__((regparm)) " if regs else ""  # stock GCC ignores this one
+    print(f"{R.choice(['static ', ''])}__attribute__((noinline{R.choice(['', ',noclone', ',noipa'])})) {attr}{rt} h{f}(" + ", ".join(f"{t} a{i}" for i, t in enumerate(ps)) + ")\n{")
+    v = [f"a{i}[{R.randrange(8)}]" if t.endswith(" *") else f"a{i}" for i, t in enumerate(ps)]
+    for i in range(R.randint(0, 2)):
+        print(f"  {R.choice(T)} v{i} = {e(v, 2)};"); v.append(f"v{i}")
+    if R.random() < .3: print(f"  if ({e(v, 1)}) return {e(v, 2)};")
+    for _ in range(R.randint(0, 3)): s(v, 1, 1, 1)
+    print(f"  return {e(v, 3)};\n}}")
+    if R.random() < .4: print(f"{attr}{rt} (*volatile ph{f})(" + ", ".join(ps) + f") = h{f};"); H.append((f"ph{f}", ps))
+    else: H.append((f"h{f}", ps))
 fs = 6
 for f in range(fs):
     L = [(f"v{i}", R.choice(T)) for i in range(R.randint(3, 7))]

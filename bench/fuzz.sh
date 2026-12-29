@@ -9,9 +9,11 @@ one() {
     ${1%gcc}objcopy -O binary "$d/e" "$d/b"
     for b in $(${1%gcc}nm "$d/e" | awk '$3 ~ /^b_/ {print $3"="$1}' | sort); do "$HERE/out/run" "$d/b" "$b" 2>&1 | awk '{print $1,$2}'; done; }
   r=$(go "$REF" -O0)
+  slow=$(awk '/TIMEOUT/ {print $1}' <<<"$r"); slow=${slow:-none}  # endless at -O0: nothing to compare with
+  r=$(grep -vwF "$slow" <<<"$r")
   for f in "-O1" "-O2 -fomit-frame-pointer" "-O3 -fsection-anchors" "-Os -fomit-frame-pointer"; do
-    n=$(go "$CC" "$f"); [[ $n == "$r" ]] || { echo "DIFF seed $s $f"; diff <(echo "$r") <(echo "$n") | head -4; }
-  done; grep -qE 'ERROR|TIMEOUT|BUILD' <<<"$r" && echo "BADREF $s $(head -1 <<<"$r")"
+    n=$(go "$CC" "$f" | grep -vwF "$slow"); [[ $n == "$r" ]] || { echo "DIFF seed $s $f"; diff <(echo "$r") <(echo "$n") | head -4; }
+  done; grep -qE 'ERROR|BUILD' <<<"$r" && echo "BADREF $s $(head -1 <<<"$r")"
   echo "ok $s"
 }
 export -f one

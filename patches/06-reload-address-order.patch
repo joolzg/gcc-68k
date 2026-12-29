@@ -1,0 +1,39 @@
+Bug in GCC: when a part of an address operand needs a reload and something in
+that part does too, combining the outer one with the output of the instruction
+made it the first one, so it used the old value of the register.
+
+--- a/gcc/reload.cc
++++ b/gcc/reload.cc
+@@ -1719,6 +1719,24 @@
+   return something_changed;
+ }
+ 
++/* Return true if reload N is for a part of an address, like an index with a
++   SIGN_EXTEND around it, and something in there has a reload of its own.  Both
++   are RELOAD_FOR_INPUT when the operand is an address, and only their order
++   makes sure that the inner one is first.  As RELOAD_OTHER, reload N would be
++   done before it.  */
++
++static bool
++input_reload_needs_other_p (int n)
++{
++  if (rld[n].when_needed != RELOAD_FOR_INPUT || REG_P (rld[n].in))
++    return false;
++  for (int j = 0; j < n_reloads; j++)
++    if (j != n && rld[j].in && rld[j].when_needed == RELOAD_FOR_INPUT
++	&& rld[j].opnum == rld[n].opnum && ! rld[j].secondary_p)
++      return true;
++  return false;
++}
++
+ /* If there is only one output reload, and it is not for an earlyclobber
+    operand, try to combine it with a (logically unrelated) input reload
+    to reduce the number of reload registers needed.
+@@ -1776,6 +1794,7 @@
+ 
+   for (i = 0; i < n_reloads; i++)
+     if (rld[i].in && ! rld[i].optional && ! rld[i].nocombine
++	&& ! input_reload_needs_other_p (i)
+ 	/* Life span of this reload must not extend past main insn.  */
+ 	&& rld[i].when_needed != RELOAD_FOR_OUTPUT_ADDRESS
+ 	&& rld[i].when_needed != RELOAD_FOR_OUTADDR_ADDRESS

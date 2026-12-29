@@ -14,6 +14,21 @@ It downloads the sources, checks them and applies `patches/`:
 | 03 | Bug in GCC: wrong condition after `dbpl` and `dbmi`, a loop could go on forever |
 | 04 | The optimizations for the 68000 |
 | 05 | Bug in GCC: a byte load became a 32 bit load, also at odd addresses |
+| 06 | Bug in GCC: a register in an address was used before it was loaded |
+
+## Arguments in registers
+
+Functions that are `static` and only called directly get their arguments in registers: two numbers in `d0` and `d1`,
+two pointers in `a0` and `a1`, the rest on the stack. So it helps to make functions `static` where possible.
+`-mno-local-regparm` turns it off.
+
+All other functions have their arguments on the stack, as assembler code expects. To have them in registers as well, also
+for calls through a pointer or to assembler code, use an attribute on the function and on the type of the pointer:
+
+    void plot(int x, int y, char *screen) __attribute__((regparm));      /* x: d0, y: d1, screen: a0 */
+    uint8_t (*read)(void *user, uint16_t address) __attribute__((regparm));
+
+Mixing the two kinds is a compile error.
 
 ## Changing the compiler
 

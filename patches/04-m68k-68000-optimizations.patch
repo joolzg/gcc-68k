@@ -1,12 +1,16 @@
 Optimizations for the 68000: dbra for counted loops, inline 32 bit multiply and
 divide by 16 bits, two byte loads at any address, cheaper masks, constants and
 shifts, section anchors, and two passes: m68k_free_regs (constants and addresses
-in free registers, zero extension without a copy) and m68k_autoinc ((a0)+).
+in free registers, zero extension without a copy, 16 bits instead of 32 where
+that is enough, no copies between registers that are not needed) and
+m68k_autoinc ((a0)+).
+Local functions have their arguments in d0, d1, a0 and a1 (-mno-local-regparm
+turns that off).  __attribute__((regparm)) does the same for any function.
 Interrupt handlers only use scratch registers that they saved.
 
 diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
---- a/gcc/config/m68k/m68k.cc	2026-12-28 22:09:08.218263744 +0100
-+++ b/gcc/config/m68k/m68k.cc	2026-12-28 22:27:29.118970861 +0100
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
 @@ -59,6 +59,11 @@
  #include "lcm.h"
  #include "cfgbuild.h"
@@ -19,7 +23,22 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
  /* ??? Need to add a dependency between m68k.o and sched-int.h.  */
  #include "sched-int.h"
  #include "insn-codes.h"
-@@ -171,11 +176,17 @@
+@@ -67,6 +72,8 @@
+ #include "builtins.h"
+ #include "rtl-iter.h"
+ #include "toplev.h"
++#include "cgraph.h"
++#include "function-abi.h"
+ 
+ /* This file should be included last.  */
+ #include "target-def.h"
+@@ -167,15 +174,24 @@
+ static void m68k_output_mi_thunk (FILE *, tree, HOST_WIDE_INT,
+ 					  HOST_WIDE_INT, tree);
+ static rtx m68k_struct_value_rtx (tree, int);
++static tree m68k_handle_regparm_attribute (tree *, tree, tree, int, bool *);
++static int m68k_comp_type_attributes (const_tree, const_tree);
+ static tree m68k_handle_fndecl_attribute (tree *node, tree name,
  					  tree args, int flags,
  					  bool *no_add_attrs);
  static void m68k_compute_frame_layout (void);
@@ -32,12 +51,13 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +static bool m68k_can_use_doloop_p (const widest_int &, const widest_int &,
 +				   unsigned int, bool);
 +static bool m68k_predict_doloop_p (class loop *);
++static const char *m68k_invalid_within_doloop (const rtx_insn *);
 +static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
 +static rtl_opt_pass *make_pass_m68k_free_regs (gcc::context *);
  #if M68K_HONOR_TARGET_STRICT_ALIGNMENT
  static bool m68k_return_in_memory (const_tree, const_tree);
  #endif
-@@ -307,6 +318,19 @@
+@@ -307,6 +323,22 @@
  #define TARGET_ASM_OUTPUT_DWARF_DTPREL m68k_output_dwarf_dtprel
  #endif
  
@@ -51,13 +71,34 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +#undef TARGET_CAN_USE_DOLOOP_P
 +#define TARGET_CAN_USE_DOLOOP_P m68k_can_use_doloop_p
 +
++#undef TARGET_INVALID_WITHIN_DOLOOP
++#define TARGET_INVALID_WITHIN_DOLOOP m68k_invalid_within_doloop
++
 +#undef TARGET_PREDICT_DOLOOP_P
 +#define TARGET_PREDICT_DOLOOP_P m68k_predict_doloop_p
 +
  #undef TARGET_LRA_P
  #define TARGET_LRA_P m68k_use_lra_p
  
-@@ -385,6 +409,9 @@
+@@ -370,12 +402,17 @@
+ #undef TARGET_C_MODE_FOR_FLOATING_TYPE
+ #define TARGET_C_MODE_FOR_FLOATING_TYPE m68k_c_mode_for_floating_type
+ 
++#undef TARGET_COMP_TYPE_ATTRIBUTES
++#define TARGET_COMP_TYPE_ATTRIBUTES m68k_comp_type_attributes
++
+ TARGET_GNU_ATTRIBUTES (m68k_attribute_table,
+ {
+   /* { name, min_len, max_len, decl_req, type_req, fn_type_req,
+        affects_type_identity, handler, exclude } */
+   { "interrupt", 0, 0, true,  false, false, false,
+     m68k_handle_fndecl_attribute, NULL },
++  { "regparm", 0, 0, false, true, true, true,
++    m68k_handle_regparm_attribute, NULL },
+   { "interrupt_handler", 0, 0, true,  false, false, false,
+     m68k_handle_fndecl_attribute, NULL },
+   { "interrupt_thread", 0, 0, true,  false, false, false,
+@@ -385,6 +422,9 @@
  #undef TARGET_DOCUMENTATION_NAME
  #define TARGET_DOCUMENTATION_NAME "m68k"
  
@@ -67,7 +108,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
  struct gcc_target targetm = TARGET_INITIALIZER;
  
  /* Base flags for 68k ISAs.  */
-@@ -509,6 +536,11 @@
+@@ -509,6 +549,11 @@
  static void
  m68k_option_override (void)
  {
@@ -79,7 +120,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
    const struct m68k_target_selection *entry;
    unsigned long target_mask;
  
-@@ -909,6 +941,17 @@
+@@ -909,6 +954,17 @@
      }
  }
  
@@ -97,7 +138,150 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
  /* Refer to the array `regs_ever_live' to determine which registers
     to save; `regs_ever_live[I]' is nonzero if register number I
     is ever used in the function.  This function is responsible for
-@@ -5520,6 +5563,12 @@
+@@ -1443,12 +1499,115 @@
+   return false;
+ }
+ 
+-/* On the m68k all args are always pushed.  */
++/* Handle the "regparm" attribute, for functions of a type that has its
++   arguments in registers.  */
++
++static tree
++m68k_handle_regparm_attribute (tree *node, tree name, tree, int,
++			       bool *no_add_attrs)
++{
++  if (stdarg_p (*node))
++    {
++      warning (OPT_Wattributes, "%qE attribute ignored for a function with "
++	       "variable arguments", name);
++      *no_add_attrs = true;
++    }
++  return NULL_TREE;
++}
++
++/* Implement TARGET_COMP_TYPE_ATTRIBUTES.  Return 0 if functions of types TYPE1
++   and TYPE2 are called in different ways.  */
++
++static int
++m68k_comp_type_attributes (const_tree type1, const_tree type2)
++{
++  return (!lookup_attribute ("regparm", TYPE_ATTRIBUTES (type1))
++	  == !lookup_attribute ("regparm", TYPE_ATTRIBUTES (type2)));
++}
++
++/* Return true if FNDECL can only be called from code that this compiler sees,
++   and does not need to follow the ABI.  */
++
++static bool
++m68k_local_function_p (tree fndecl)
++{
++  if (!TARGET_LOCAL_REGPARM || !fndecl || TREE_CODE (fndecl) != FUNCTION_DECL)
++    return false;
++
++  cgraph_node *node = cgraph_node::get (fndecl);
++  if (node)
++    node = node->function_symbol ();
++  /* The caller and the function itself must get the same answer, so only look
++     at the function.  Profiling code and stack limits need registers at the
++     start of the function.  */
++  return (node && node->local && node->can_change_signature
++	  && opt_for_fn (node->decl, optimize)
++	  && !profile_flag && !stack_limit_rtx
++	  && !stdarg_p (TREE_TYPE (node->decl))
++	  && m68k_get_function_kind (node->decl) == m68k_fk_normal_function);
++}
++
++/* Start scanning the arguments of a function of type FNTYPE.  FNDECL is NULL if
++   it is not known which one it is, and both are for a library function.
++
++   Arguments are on the stack, as the ABI says.  Those of local functions, and
++   of functions with the "regparm" attribute, are in d0, d1, a0 and a1.  A push
++   and a load of an argument take 28 cycles or more on the 68000, a move between
++   registers takes 4.  */
++
++void
++m68k_init_cumulative_args (CUMULATIVE_ARGS *cum, tree fntype, tree fndecl)
++{
++  cum->bytes = 0;
++  cum->free_regs = 0;
++
++  if (m68k_local_function_p (fndecl))
++    fntype = TREE_TYPE (cgraph_node::get (fndecl)->function_symbol ()->decl);
++  else if (!fntype || !lookup_attribute ("regparm", TYPE_ATTRIBUTES (fntype)))
++    return;
++  else if (fndecl && DECL_P (fndecl) && DECL_STATIC_CHAIN (fndecl))
++    /* A caller that only has a pointer would use the register of the static
++       chain for an argument.  */
++    error_at (DECL_SOURCE_LOCATION (fndecl), "nested function %qD cannot have "
++	      "the %<regparm%> attribute", fndecl);
++
++  for (unsigned regno : { D0_REG, D0_REG + 1, A0_REG, A1_REG })
++    if (!fixed_regs[regno] && !global_regs[regno])
++      cum->free_regs |= 1U << regno;
++  if (fndecl && DECL_P (fndecl) && DECL_STATIC_CHAIN (fndecl))
++    cum->free_regs &= ~(1U << STATIC_CHAIN_REGNUM);
++  /* One of these has the address of the result.  */
++  if (aggregate_value_p (TREE_TYPE (fntype), fntype))
++    cum->free_regs &= ~((1U << A0_REG) | (1U << A1_REG));
++}
++
++/* The register for ARG, or -1 if it is on the stack.  */
++
++static int
++m68k_arg_regno (const CUMULATIVE_ARGS *cum, const function_arg_info &arg)
++{
++  if (!cum->free_regs || arg.end_marker_p () || !arg.type
++      || AGGREGATE_TYPE_P (arg.type)
++      || (GET_MODE_CLASS (arg.mode) != MODE_INT
++	  && (arg.mode != SFmode || TARGET_HARD_FLOAT))
++      || GET_MODE_SIZE (arg.mode) > UNITS_PER_WORD)
++    return -1;
++
++  static const int data[] = { D0_REG, D0_REG + 1 };
++  static const int address[] = { A0_REG, A1_REG };
++  for (int regno : POINTER_TYPE_P (arg.type) ? address : data)
++    if (cum->free_regs & (1U << regno))
++      return regno;
++  return -1;
++}
++
++/* Implement TARGET_FUNCTION_ARG.  */
+ 
+ static rtx
+-m68k_function_arg (cumulative_args_t, const function_arg_info &)
++m68k_function_arg (cumulative_args_t cum_v, const function_arg_info &arg)
+ {
+-  return NULL_RTX;
++  int regno = m68k_arg_regno (get_cumulative_args (cum_v), arg);
++  return regno < 0 ? NULL_RTX : gen_rtx_REG (arg.mode, regno);
+ }
+ 
+ static void
+@@ -1456,8 +1615,12 @@
+ 			   const function_arg_info &arg)
+ {
+   CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
++  int regno = m68k_arg_regno (cum, arg);
+ 
+-  *cum += (arg.promoted_size_in_bytes () + 3) & ~3;
++  if (regno >= 0)
++    cum->free_regs &= ~(1U << regno);
++  else
++    cum->bytes += (arg.promoted_size_in_bytes () + 3) & ~3;
+ }
+ 
+ /* Convert X to a legitimate function call memory reference and return the
+@@ -1696,6 +1859,9 @@
+   rtx set = single_set (insn);
+   rtx dest = SET_DEST (set);
+   rtx src = SET_SRC (set);
++  /* The flags are those of the part that was changed.  */
++  if (GET_CODE (dest) == STRICT_LOW_PART)
++    dest = XEXP (dest, 0);
+   if (side_effects_p (dest))
+       dest = NULL_RTX;
+ 
+@@ -5520,6 +5686,12 @@
    if (!side_effects_p (operands[0]))
      flags_operand1 = operands[0];
    flags_valid = FLAGS_VALID_YES;
@@ -110,7 +294,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
    return "and%.l %2,%0";
  }
  
-@@ -7258,6 +7307,1276 @@
+@@ -7258,6 +7430,2526 @@
    return default_mode_for_floating_type (ti);
  }
  
@@ -278,6 +462,1235 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  auto_vec<m68k_use> uses;
 +};
 +
++/* Return true if X has any part of register REG in it.  reg_mentioned_p does
++   not see the second register of a pair.  */
++
++static bool
++m68k_mentions_p (const_rtx reg, const_rtx x)
++{
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, x, NONCONST)
++    if (REG_P (*iter) && REGNO (*iter) <= REGNO (reg)
++	&& REGNO (reg) < END_REGNO (*iter))
++      return true;
++  return false;
++}
++
++/* Operations in 32 bits that can be done in 16, because the other bits are
++   known to be zero.  For every data register this keeps which bits can be
++   something else than zero.  */
++
++class m68k_narrow
++{
++public:
++  bool run ();
++
++private:
++  struct state
++  {
++    unsigned HOST_WIDE_INT bits[8];
++  };
++
++  state m_now;
++  machine_mode m_set_mode[8];	/* Of the last instruction that changed it.  */
++
++  static unsigned HOST_WIDE_INT ones (unsigned HOST_WIDE_INT x)
++    { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
++  unsigned HOST_WIDE_INT value (rtx, machine_mode);
++  void update (rtx_insn *);
++  bool change (rtx_insn *, rtx);
++  bool change_jump (rtx_insn *);
++  bool change_clear (rtx_insn *, rtx);
++  bool change_insn (rtx_insn *);
++  static rtx low (rtx x)
++    { return gen_rtx_STRICT_LOW_PART (VOIDmode,
++				      gen_rtx_REG (HImode, REGNO (x))); }
++};
++
++/* The bits of X that can be set, at least in MODE.  */
++
++unsigned HOST_WIDE_INT
++m68k_narrow::value (rtx x, machine_mode mode)
++{
++  const unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++  const unsigned bits = GET_MODE_BITSIZE (as_a <scalar_int_mode> (mode));
++  unsigned HOST_WIDE_INT a, b;
++
++  switch (GET_CODE (x))
++    {
++    case CONST_INT:
++      return INTVAL (x) & all;
++
++    case REG:
++      return DATA_REG_P (x) ? m_now.bits[REGNO (x)] & all : all;
++
++    case ZERO_EXTEND:
++      return value (XEXP (x, 0), GET_MODE (XEXP (x, 0)));
++
++    case SIGN_EXTEND:
++      {
++	machine_mode inner = GET_MODE (XEXP (x, 0));
++	a = value (XEXP (x, 0), inner);
++	return a & ~(GET_MODE_MASK (inner) >> 1) ? all : a;
++      }
++
++    case AND:
++      return value (XEXP (x, 0), mode) & value (XEXP (x, 1), mode);
++
++    case IOR:
++    case XOR:
++      return value (XEXP (x, 0), mode) | value (XEXP (x, 1), mode);
++
++    case PLUS:
++      a = value (XEXP (x, 0), mode);
++      b = value (XEXP (x, 1), mode);
++      return a + b > all ? all : ones (a + b);
++
++    case ASHIFT:
++    case LSHIFTRT:
++    case ASHIFTRT:
++      a = value (XEXP (x, 0), mode);
++      if (GET_CODE (x) == ASHIFTRT && (a & ~(all >> 1)))
++	return all;
++      if (!CONST_INT_P (XEXP (x, 1))
++	  || !IN_RANGE (INTVAL (XEXP (x, 1)), 0, bits - 1))
++	return GET_CODE (x) == ASHIFT ? all : ones (a);
++      return (GET_CODE (x) == ASHIFT ? a << INTVAL (XEXP (x, 1))
++	      : a >> INTVAL (XEXP (x, 1))) & all;
++
++    default:
++      return all;
++    }
++}
++
++/* What INSN does to the registers.  Only a STRICT_LOW_PART surely leaves the
++   other bits alone.  */
++
++void
++m68k_narrow::update (rtx_insn *insn)
++{
++  const unsigned HOST_WIDE_INT all = GET_MODE_MASK (SImode);
++  rtx set = CALL_P (insn) ? NULL_RTX : single_set (insn);
++  int regno = -1;
++  unsigned HOST_WIDE_INT result = all;
++  machine_mode mode = VOIDmode;
++
++  if (set)
++    {
++      rtx dest = SET_DEST (set);
++      const bool strict = GET_CODE (dest) == STRICT_LOW_PART;
++      if (strict)
++	dest = XEXP (dest, 0);
++      if (REG_P (dest) && DATA_REG_P (dest)
++	  && (GET_MODE (dest) == SImode || GET_MODE (dest) == HImode
++	      || GET_MODE (dest) == QImode))
++	{
++	  regno = REGNO (dest);
++	  mode = GET_MODE (dest);
++	  result = value (SET_SRC (set), mode);
++	  if (mode != SImode)
++	    result |= ((strict ? m_now.bits[regno] : all)
++		       & ~GET_MODE_MASK (mode));
++	}
++    }
++
++  df_ref ref;
++  FOR_EACH_INSN_DEF (ref, insn)
++    if (DF_REF_REGNO (ref) < 8)
++      {
++	m_now.bits[DF_REF_REGNO (ref)] = all;
++	m_set_mode[DF_REF_REGNO (ref)] = VOIDmode;
++      }
++  if (CALL_P (insn))
++    for (unsigned i = 0; i < 8; i++)
++      if (call_used_regs[i])
++	{
++	  m_now.bits[i] = all;
++	  m_set_mode[i] = VOIDmode;
++	}
++  if (regno >= 0)
++    {
++      m_now.bits[regno] = result;
++      m_set_mode[regno] = mode;
++    }
++}
++
++/* Make PATTERN the pattern of INSN, if there is an instruction for it.  */
++
++bool
++m68k_narrow::change (rtx_insn *insn, rtx pattern)
++{
++  if (!validate_change (insn, &PATTERN (insn), pattern, false))
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insn %d done in fewer bits\n", INSN_UID (insn));
++  remove_reg_equal_equiv_notes (insn);
++  df_insn_rescan (insn);
++  return true;
++}
++
++/* A comparison.  Against zero it depends on the instruction before it which
++   mode is best: when that is the same one there is no tst.  */
++
++bool
++m68k_narrow::change_jump (rtx_insn *insn)
++{
++  rtx set = pc_set (insn);
++  if (!set || !any_condjump_p (insn) || GET_CODE (PATTERN (insn)) != SET)
++    return false;
++  rtx cond = XEXP (SET_SRC (set), 0);
++  if (!COMPARISON_P (cond))
++    return false;
++  rtx x = XEXP (cond, 0), y = XEXP (cond, 1);
++  if (!REG_P (x) || !DATA_REG_P (x) || GET_MODE (x) != SImode
++      || !(CONST_INT_P (y) || (REG_P (y) && DATA_REG_P (y))))
++    return false;
++
++  rtx_code code = GET_CODE (cond);
++  machine_mode mode = HImode;
++  if (y == const0_rtx)
++    {
++      mode = m_set_mode[REGNO (x)];
++      if ((code != EQ && code != NE) || (mode != HImode && mode != QImode))
++	return false;
++    }
++  unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++  if (code == GT || code == GE || code == LT || code == LE)
++    all >>= 1;
++  if ((value (x, SImode) | value (y, SImode)) & ~all)
++    return false;
++
++  rtx new_y = (CONST_INT_P (y) ? gen_int_mode (INTVAL (y), mode)
++	       : gen_rtx_REG (mode, REGNO (y)));
++  rtx new_cond = gen_rtx_fmt_ee (code, GET_MODE (cond),
++				 gen_rtx_REG (mode, REGNO (x)), new_y);
++  rtx src = SET_SRC (set);
++  return change (insn, gen_rtx_SET (SET_DEST (set),
++				    gen_rtx_IF_THEN_ELSE (GET_MODE (src),
++							  new_cond,
++							  XEXP (src, 1),
++							  XEXP (src, 2))));
++}
++
++/* X is cleared in INSN, normally before a part of it is loaded.  */
++
++bool
++m68k_narrow::change_clear (rtx_insn *insn, rtx x)
++{
++  rtx_insn *next = NEXT_INSN (insn);
++  while (next && (DEBUG_INSN_P (next)
++		  || (NOTE_P (next) && !NOTE_INSN_BASIC_BLOCK_P (next))))
++    next = NEXT_INSN (next);
++  if (!next || !NONJUMP_INSN_P (next) || RTX_FRAME_RELATED_P (next)
++      || GET_CODE (PATTERN (next)) != SET)
++    return false;
++  rtx dest = SET_DEST (PATTERN (next)), src = SET_SRC (PATTERN (next));
++  if (GET_CODE (dest) != STRICT_LOW_PART || !REG_P (XEXP (dest, 0))
++      || REGNO (XEXP (dest, 0)) != REGNO (x)
++      || reg_overlap_mentioned_p (x, src))
++    return false;
++
++  const unsigned HOST_WIDE_INT part
++    = GET_MODE_MASK (GET_MODE (XEXP (dest, 0)));
++  if ((m_now.bits[REGNO (x)] & ~part) == 0)
++    ;
++  else if (REG_P (src) && DATA_REG_P (src) && GET_MODE (x) == SImode
++	   && (m_now.bits[REGNO (src)] & ~part) == 0)
++    {
++      if (!change (next, gen_rtx_SET (x, gen_rtx_REG (SImode, REGNO (src)))))
++	return false;
++    }
++  else
++    return false;
++
++  if (dump_file)
++    fprintf (dump_file, "insn %d clears zeros\n", INSN_UID (insn));
++  delete_insn (insn);
++  return true;
++}
++
++bool
++m68k_narrow::change_insn (rtx_insn *insn)
++{
++  if (JUMP_P (insn))
++    return change_jump (insn);
++  if (!NONJUMP_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
++      || GET_CODE (PATTERN (insn)) != SET)
++    return false;
++  rtx x = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  if (!REG_P (x) || !DATA_REG_P (x))
++    return false;
++  if (src == const0_rtx && (GET_MODE (x) == SImode || GET_MODE (x) == HImode))
++    return change_clear (insn, x);
++  if (GET_MODE (x) != SImode)
++    return false;
++
++  const unsigned HOST_WIDE_INT word = GET_MODE_MASK (HImode);
++  const unsigned HOST_WIDE_INT old = m_now.bits[REGNO (x)];
++  rtx reg = gen_rtx_REG (HImode, REGNO (x));
++
++  /* move.w for a constant.  */
++  if (CONST_INT_P (src))
++    return (old <= word && IN_RANGE (INTVAL (src), 128, 65535)
++	    && change (insn, gen_rtx_SET (low (x),
++					  gen_int_mode (INTVAL (src),
++							HImode))));
++
++  /* ext.l of what is not negative.  */
++  if (GET_CODE (src) == SIGN_EXTEND && REG_P (XEXP (src, 0))
++      && REGNO (XEXP (src, 0)) == REGNO (x)
++      && (old & ~(GET_MODE_MASK (GET_MODE (XEXP (src, 0))) >> 1)) == 0)
++    {
++      if (dump_file)
++	fprintf (dump_file, "insn %d does nothing\n", INSN_UID (insn));
++      delete_insn (insn);
++      return true;
++    }
++
++  if (!BINARY_P (src))
++    return false;
++  const rtx_code code = GET_CODE (src);
++  rtx a = XEXP (src, 0), b = XEXP (src, 1);
++  if (COMMUTATIVE_ARITH_P (src) && !rtx_equal_p (a, x))
++    std::swap (a, b);
++  if (!rtx_equal_p (a, x) || old > word)
++    return false;
++
++  switch (code)
++    {
++    case AND:
++      if (CONST_INT_P (b) && (old & ~UINTVAL (b)) == 0)
++	{
++	  if (dump_file)
++	    fprintf (dump_file, "insn %d does nothing\n", INSN_UID (insn));
++	  delete_insn (insn);
++	  return true;
++	}
++      /* FALLTHRU */
++    case PLUS:
++    case IOR:
++    case XOR:
++      if (!CONST_INT_P (b) && !(REG_P (b) && DATA_REG_P (b)))
++	return false;
++      if (code != AND
++	  && (code == PLUS ? old + value (b, SImode)
++	      : value (b, SImode)) > word)
++	return false;
++      b = (CONST_INT_P (b) ? gen_int_mode (INTVAL (b), HImode)
++	   : gen_rtx_REG (HImode, REGNO (b)));
++      return change (insn, gen_rtx_SET (low (x),
++					gen_rtx_fmt_ee (code, HImode, reg,
++							b)));
++
++    case ASHIFT:
++      if (!CONST_INT_P (b) || !IN_RANGE (INTVAL (b), 1, 8)
++	  || (old << INTVAL (b)) > word)
++	return false;
++      /* add.w takes 4 cycles, lsl.w #1 8 and lsl.w #2 10.  */
++      if (INTVAL (b) == 1
++	  || (INTVAL (b) == 2
++	      && optimize_bb_for_speed_p (BLOCK_FOR_INSN (insn))))
++	{
++	  rtx add = gen_rtx_SET (low (x), gen_rtx_PLUS (HImode, reg, reg));
++	  if (!change (insn, add))
++	    return false;
++	  if (INTVAL (b) == 2)
++	    emit_insn_before (copy_rtx (add), insn);
++	  return true;
++	}
++      return change (insn, gen_rtx_SET (low (x),
++					gen_rtx_ASHIFT (HImode, reg, b)));
++
++    case ASHIFTRT:
++      if (old > word >> 1)
++	return false;
++      /* FALLTHRU */
++    case LSHIFTRT:
++      if (!CONST_INT_P (b) || !IN_RANGE (INTVAL (b), 1, 8))
++	return false;
++      return change (insn, gen_rtx_SET (low (x),
++					gen_rtx_LSHIFTRT (HImode, reg, b)));
++
++    default:
++      return false;
++    }
++}
++
++bool
++m68k_narrow::run ()
++{
++  auto_vec<state> in, out;
++  auto_sbitmap reached (last_basic_block_for_fn (cfun));
++  basic_block bb;
++  rtx_insn *insn, *next;
++  edge e;
++  edge_iterator ei;
++  bool changed;
++
++  in.safe_grow_cleared (last_basic_block_for_fn (cfun));
++  out.safe_grow_cleared (last_basic_block_for_fn (cfun));
++  bitmap_clear (reached);
++  int *order = XNEWVEC (int, n_basic_blocks_for_fn (cfun));
++  const int n = pre_and_rev_post_order_compute (NULL, order, false);
++
++  /* The bits at the start of every block.  They only get more, so this ends.  */
++  do
++    {
++      changed = false;
++      for (int i = 0; i < n; i++)
++	{
++	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
++	  state start = in[bb->index];
++	  FOR_EACH_EDGE (e, ei, bb->preds)
++	    for (int r = 0; r < 8; r++)
++	      if (e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
++		  || (e->flags & EDGE_COMPLEX))
++		start.bits[r] = GET_MODE_MASK (SImode);
++	      else if (bitmap_bit_p (reached, e->src->index))
++		start.bits[r] |= out[e->src->index].bits[r];
++	  if (bitmap_bit_p (reached, bb->index)
++	      && memcmp (&start, &in[bb->index], sizeof (state)) == 0)
++	    continue;
++
++	  in[bb->index] = m_now = start;
++	  bitmap_set_bit (reached, bb->index);
++	  FOR_BB_INSNS (bb, insn)
++	    if (NONDEBUG_INSN_P (insn))
++	      update (insn);
++	  out[bb->index] = m_now;
++	  changed = true;
++	}
++    }
++  while (changed);
++  XDELETEVEC (order);
++
++  FOR_EACH_BB_FN (bb, cfun)
++    if (bitmap_bit_p (reached, bb->index))
++      {
++	bool bb_changed = false;
++	m_now = in[bb->index];
++	for (auto &mode : m_set_mode)
++	  mode = VOIDmode;
++	FOR_BB_INSNS_SAFE (bb, insn, next)
++	  if (NONDEBUG_INSN_P (insn))
++	    {
++	      if (change_insn (insn))
++		bb_changed = true;
++	      if (!insn->deleted ())
++		update (insn);
++	    }
++	if (bb_changed)
++	  {
++	    df_set_bb_dirty (bb);
++	    changed = true;
++	  }
++      }
++  return changed;
++}
++
++/* The bits of d0 and d1 that local functions look at, by DECL_UID.  A function
++   is compiled before the ones that call it when that is possible.  */
++
++struct m68k_arg_bits
++{
++  unsigned HOST_WIDE_INT bits[2];
++};
++static hash_map<int_hash<int, -1, -2>, m68k_arg_bits> *m68k_local_arg_bits;
++
++/* Do no more than what is needed: when nothing looks at the upper half of a
++   register, 16 bits are enough for what is done with it.  This looks at the
++   code from the end to the start, m68k_narrow does it the other way.  */
++
++class m68k_demand
++{
++public:
++  bool run ();
++
++private:
++  struct state
++  {
++    unsigned HOST_WIDE_INT bits[8];
++  };
++
++  state m_now;		/* What is needed after the current instruction.  */
++
++  static unsigned HOST_WIDE_INT ones (unsigned HOST_WIDE_INT x)
++    { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
++  void need_all (const_rtx);
++  void need (rtx, unsigned HOST_WIDE_INT, machine_mode);
++  void need_call (rtx_insn *);
++  void update (rtx_insn *);
++  bool change (rtx_insn *, rtx);
++  bool change_insn (rtx_insn *);
++};
++
++/* All registers in X are needed, as far as their mode goes.  */
++
++void
++m68k_demand::need_all (const_rtx x)
++{
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, x, NONCONST)
++    if (REG_P (*iter) && DATA_REG_P (*iter))
++      {
++	if (REG_NREGS (*iter) == 1)
++	  m_now.bits[REGNO (*iter)] |= GET_MODE_MASK (GET_MODE (*iter));
++	else
++	  for (unsigned r = REGNO (*iter); r < MIN (END_REGNO (*iter), 8); r++)
++	    m_now.bits[r] = GET_MODE_MASK (SImode);
++      }
++}
++
++/* The bits BITS of X are needed, a value in MODE.  */
++
++void
++m68k_demand::need (rtx x, unsigned HOST_WIDE_INT bits, machine_mode mode)
++{
++  const unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++  const unsigned HOST_WIDE_INT sign = all & ~(all >> 1);
++  bits &= all;
++
++  switch (GET_CODE (x))
++    {
++    case REG:
++      if (DATA_REG_P (x) && REG_NREGS (x) == 1)
++	m_now.bits[REGNO (x)] |= bits;
++      else
++	need_all (x);
++      return;
++
++    case CONST_INT:
++      return;
++
++    case NOT:
++      need (XEXP (x, 0), bits, mode);
++      return;
++
++    case NEG:
++      need (XEXP (x, 0), ones (bits), mode);
++      return;
++
++    case PLUS:
++    case MINUS:
++      need (XEXP (x, 0), ones (bits), mode);
++      need (XEXP (x, 1), ones (bits), mode);
++      return;
++
++    case AND:
++      need (XEXP (x, 0), (CONST_INT_P (XEXP (x, 1))
++			  ? bits & UINTVAL (XEXP (x, 1)) : bits), mode);
++      need (XEXP (x, 1), bits, mode);
++      return;
++
++    case IOR:
++      need (XEXP (x, 0), (CONST_INT_P (XEXP (x, 1))
++			  ? bits & ~UINTVAL (XEXP (x, 1)) : bits), mode);
++      need (XEXP (x, 1), bits, mode);
++      return;
++
++    case XOR:
++      need (XEXP (x, 0), bits, mode);
++      need (XEXP (x, 1), bits, mode);
++      return;
++
++    case ASHIFT:
++    case LSHIFTRT:
++    case ASHIFTRT:
++      {
++	if (!CONST_INT_P (XEXP (x, 1))
++	    || !IN_RANGE (INTVAL (XEXP (x, 1)), 0, 31)
++	    || (all >> INTVAL (XEXP (x, 1))) == 0)
++	  break;
++	const int n = INTVAL (XEXP (x, 1));
++	if (GET_CODE (x) == ASHIFT)
++	  need (XEXP (x, 0), bits >> n, mode);
++	else
++	  {
++	    const bool copies = ((bits << n) & ~all) != 0;
++	    need (XEXP (x, 0),
++		  (bits << n)
++		  | (copies && GET_CODE (x) == ASHIFTRT ? sign : 0), mode);
++	  }
++	return;
++      }
++
++    case ZERO_EXTEND:
++      need (XEXP (x, 0), bits, GET_MODE (XEXP (x, 0)));
++      return;
++
++    case SIGN_EXTEND:
++      {
++	machine_mode inner = GET_MODE (XEXP (x, 0));
++	const unsigned HOST_WIDE_INT part = GET_MODE_MASK (inner);
++	need (XEXP (x, 0), bits | (bits & ~part ? part & ~(part >> 1) : 0),
++	      inner);
++	return;
++      }
++
++    default:
++      break;
++    }
++  need_all (x);
++}
++
++/* A call.  Its arguments in registers are all needed, unless the function is
++   known not to look at some bits.  */
++
++void
++m68k_demand::need_call (rtx_insn *insn)
++{
++  const function_abi abi = insn_callee_abi (insn);
++  for (unsigned r = 0; r < 8; r++)
++    if (abi.clobbers_full_reg_p (r))
++      m_now.bits[r] = 0;
++  df_ref ref;
++  FOR_EACH_INSN_DEF (ref, insn)
++    if (DF_REF_REGNO (ref) < 8 && !(DF_REF_FLAGS (ref) & DF_REF_CONDITIONAL))
++      m_now.bits[DF_REF_REGNO (ref)] = 0;
++
++  rtx call = get_call_rtx_from (insn);
++  if (call)
++    need_all (call);
++  else
++    need_all (PATTERN (insn));
++
++  m68k_arg_bits *known = NULL;
++  tree decl = get_call_fndecl (insn);
++  if (decl && m68k_local_arg_bits)
++    if (cgraph_node *node = cgraph_node::get (decl))
++      known = m68k_local_arg_bits->get (DECL_UID (node->function_symbol ()
++						  ->decl));
++  for (rtx link = CALL_INSN_FUNCTION_USAGE (insn); link; link = XEXP (link, 1))
++    if (GET_CODE (XEXP (link, 0)) == USE)
++      {
++	rtx x = XEXP (XEXP (link, 0), 0);
++	if (known && REG_P (x) && REGNO (x) < 2 && REG_NREGS (x) == 1)
++	  m_now.bits[REGNO (x)] |= (known->bits[REGNO (x)]
++				    & GET_MODE_MASK (GET_MODE (x)));
++	else
++	  need_all (x);
++      }
++}
++
++/* Go from what is needed after INSN to what is needed before it.  */
++
++void
++m68k_demand::update (rtx_insn *insn)
++{
++  if (CALL_P (insn))
++    {
++      need_call (insn);
++      return;
++    }
++
++  rtx set = PATTERN (insn);
++  if (asm_noperands (set) >= 0 || GET_CODE (set) == ASM_INPUT)
++    {
++      /* It can use any size of a register.  */
++      df_ref ref;
++      FOR_EACH_INSN_USE (ref, insn)
++	if (DF_REF_REGNO (ref) < 8)
++	  m_now.bits[DF_REF_REGNO (ref)] = GET_MODE_MASK (SImode);
++      return;
++    }
++  if (GET_CODE (set) != SET)
++    {
++      need_all (set);
++      return;
++    }
++
++  rtx dest = SET_DEST (set);
++  const bool strict = GET_CODE (dest) == STRICT_LOW_PART;
++  if (strict)
++    dest = XEXP (dest, 0);
++  scalar_int_mode mode;
++  if (REG_P (dest) && DATA_REG_P (dest) && REG_NREGS (dest) == 1
++      && is_a <scalar_int_mode> (GET_MODE (dest), &mode))
++    {
++      const unsigned HOST_WIDE_INT part = GET_MODE_MASK (mode);
++      const unsigned HOST_WIDE_INT bits = m_now.bits[REGNO (dest)] & part;
++      if (strict)
++	m_now.bits[REGNO (dest)] &= ~part;
++      else
++	m_now.bits[REGNO (dest)] = 0;
++      need (SET_SRC (set), bits, mode);
++    }
++  else if (!strict && REG_P (dest))
++    {
++      for (unsigned r = REGNO (dest); r < MIN (END_REGNO (dest), 8); r++)
++	m_now.bits[r] = 0;
++      need_all (SET_SRC (set));
++    }
++  else
++    need_all (set);
++}
++
++/* Make PATTERN the pattern of INSN, if there is an instruction for it.  */
++
++bool
++m68k_demand::change (rtx_insn *insn, rtx pattern)
++{
++  if (!validate_change (insn, &PATTERN (insn), pattern, false))
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insn %d does not need all bits\n", INSN_UID (insn));
++  remove_reg_equal_equiv_notes (insn);
++  df_insn_rescan (insn);
++  return true;
++}
++
++bool
++m68k_demand::change_insn (rtx_insn *insn)
++{
++  if (!NONJUMP_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
++      || GET_CODE (PATTERN (insn)) != SET
++      || find_reg_note (insn, REG_INC, NULL_RTX))
++    return false;
++
++  rtx x = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  const bool strict = GET_CODE (x) == STRICT_LOW_PART;
++  if (strict)
++    x = XEXP (x, 0);
++  scalar_int_mode mode;
++  if (!REG_P (x) || !DATA_REG_P (x) || fixed_regs[REGNO (x)]
++      || global_regs[REGNO (x)]
++      || !is_a <scalar_int_mode> (GET_MODE (x), &mode)
++      || GET_MODE_SIZE (mode) > 4
++      || side_effects_p (src) || GET_CODE (src) == ASM_OPERANDS)
++    return false;
++
++  const unsigned HOST_WIDE_INT part = GET_MODE_MASK (mode);
++  const unsigned HOST_WIDE_INT word = GET_MODE_MASK (HImode);
++  const unsigned HOST_WIDE_INT now = m_now.bits[REGNO (x)];
++  const unsigned HOST_WIDE_INT bits = now & part;
++
++  /* It keeps all bits that are needed.  */
++  rtx a = UNARY_P (src) || BINARY_P (src) ? XEXP (src, 0) : NULL_RTX;
++  rtx b = BINARY_P (src) ? XEXP (src, 1) : NULL_RTX;
++  const bool same = a && REG_P (a) && REGNO (a) == REGNO (x);
++  bool nothing = bits == 0;
++  if (same && GET_CODE (src) == AND && CONST_INT_P (b))
++    nothing |= (bits & ~UINTVAL (b)) == 0;
++  if (same && (GET_CODE (src) == IOR || GET_CODE (src) == XOR)
++      && CONST_INT_P (b))
++    nothing |= (bits & UINTVAL (b)) == 0;
++  if (same && (GET_CODE (src) == SIGN_EXTEND || GET_CODE (src) == ZERO_EXTEND))
++    nothing |= (bits & ~GET_MODE_MASK (GET_MODE (a))) == 0;
++  /* When all of X was set here, the rest of it was not needed, so what is in
++     it now does not matter.  */
++  if (nothing)
++    {
++      if (dump_file)
++	fprintf (dump_file, "insn %d does nothing that is needed\n",
++		 INSN_UID (insn));
++      delete_insn (insn);
++      return true;
++    }
++
++  /* What is in the rest of the register does not matter.  */
++  if (strict)
++    return ((now & ~part) == 0
++	    && change (insn, gen_rtx_SET (x, src)));
++
++  if (mode != SImode || (now & ~word) != 0)
++    return false;
++
++  rtx low = gen_rtx_REG (HImode, REGNO (x));
++  auto half = [] (rtx op) -> rtx
++    {
++      if (CONST_INT_P (op))
++	return gen_int_mode (INTVAL (op), HImode);
++      if (REG_P (op) && REGNO (op) <= SP_REG)
++	return gen_rtx_REG (HImode, REGNO (op));
++      return NULL_RTX;
++    };
++
++  if (CONST_INT_P (src))
++    return (!IN_RANGE (INTVAL (src), -128, 127)
++	    && change (insn, gen_rtx_SET (low, half (src))));
++  if (MEM_P (src))
++    /* The lower half is the last one.  */
++    return (!MEM_VOLATILE_P (src) && !REG_P (XEXP (src, 0))
++	    && offsettable_memref_p (src)
++	    && !mode_dependent_address_p (XEXP (src, 0), MEM_ADDR_SPACE (src))
++	    && change (insn, gen_rtx_SET (low, adjust_address (src, HImode,
++							       2))));
++
++  switch (GET_CODE (src))
++    {
++    case NOT:
++    case NEG:
++      return (same
++	      && change (insn, gen_rtx_SET (low, gen_rtx_fmt_e (GET_CODE (src),
++								HImode,
++								low))));
++
++    case PLUS:
++    case MINUS:
++    case AND:
++    case IOR:
++    case XOR:
++      if (!same && COMMUTATIVE_ARITH_P (src) && REG_P (b)
++	  && REGNO (b) == REGNO (x))
++	std::swap (a, b);
++      else if (!same)
++	return false;
++      if (!half (b))
++	return false;
++      return change (insn, gen_rtx_SET (low,
++					gen_rtx_fmt_ee (GET_CODE (src), HImode,
++							low, half (b))));
++
++    case ASHIFT:
++      if (!same || !CONST_INT_P (b) || !IN_RANGE (INTVAL (b), 1, 8))
++	return false;
++      if (INTVAL (b) == 1)
++	return change (insn, gen_rtx_SET (low, gen_rtx_PLUS (HImode, low,
++							     low)));
++      return change (insn, gen_rtx_SET (low, gen_rtx_ASHIFT (HImode, low, b)));
++
++    case ASHIFTRT:
++    case LSHIFTRT:
++      if (!same || !CONST_INT_P (b) || !IN_RANGE (INTVAL (b), 1, 8)
++	  || ((bits << INTVAL (b)) & ~word) != 0)
++	return false;
++      return change (insn, gen_rtx_SET (low, gen_rtx_LSHIFTRT (HImode, low,
++							       b)));
++
++    default:
++      return false;
++    }
++}
++
++bool
++m68k_demand::run ()
++{
++  auto_vec<state> in;
++  basic_block bb;
++  rtx_insn *insn, *prev;
++  edge e;
++  edge_iterator ei;
++  bool changed;
++
++  in.safe_grow_cleared (last_basic_block_for_fn (cfun));
++  int *order = XNEWVEC (int, n_basic_blocks_for_fn (cfun));
++  const int n = pre_and_rev_post_order_compute (NULL, order, false);
++
++  auto at_end = [&] (basic_block block)
++    {
++      memset (&m_now, 0, sizeof (m_now));
++      /* What the end of the function needs is not in the instructions.  */
++      bool all = EDGE_COUNT (block->succs) == 0;
++      FOR_EACH_EDGE (e, ei, block->succs)
++	if (e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++	    || (e->flags & EDGE_COMPLEX))
++	  all = true;
++	else
++	  for (unsigned r = 0; r < 8; r++)
++	    m_now.bits[r] |= in[e->dest->index].bits[r];
++      for (unsigned r = 0; r < 8; r++)
++	if (global_regs[r]
++	    || (all && REGNO_REG_SET_P (df_get_live_out (block), r)))
++	  m_now.bits[r] = GET_MODE_MASK (SImode);
++    };
++
++  /* What is needed at the start of every block.  It only gets more, so this
++     ends.  */
++  do
++    {
++      changed = false;
++      for (int i = n - 1; i >= 0; i--)
++	{
++	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
++	  at_end (bb);
++	  FOR_BB_INSNS_REVERSE (bb, insn)
++	    if (NONDEBUG_INSN_P (insn))
++	      update (insn);
++	  if (memcmp (&m_now, &in[bb->index], sizeof (state)) != 0)
++	    {
++	      in[bb->index] = m_now;
++	      changed = true;
++	    }
++	}
++    }
++  while (changed);
++
++  for (int i = 0; i < n; i++)
++    {
++      bool bb_changed = false;
++      bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
++      at_end (bb);
++      FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++	if (NONDEBUG_INSN_P (insn))
++	  {
++	    if (change_insn (insn))
++	      bb_changed = true;
++	    if (!insn->deleted ())
++	      update (insn);
++	  }
++      if (bb_changed)
++	{
++	  df_set_bb_dirty (bb);
++	  changed = true;
++	}
++    }
++  XDELETEVEC (order);
++
++  /* Remember what is needed of the arguments.  */
++  cgraph_node *node = cgraph_node::get (current_function_decl);
++  if (node && node->local && single_succ_p (ENTRY_BLOCK_PTR_FOR_FN (cfun)))
++    {
++      const state &start
++	= in[single_succ (ENTRY_BLOCK_PTR_FOR_FN (cfun))->index];
++      if (!m68k_local_arg_bits)
++	m68k_local_arg_bits
++	  = new hash_map<int_hash<int, -1, -2>, m68k_arg_bits>;
++      m68k_local_arg_bits->put (DECL_UID (current_function_decl),
++				{ { start.bits[0], start.bits[1] } });
++    }
++  return changed;
++}
++
++/* Copies between registers that are not needed when one of both registers has
++   the value all the time.  The register allocator leaves many of these, and so
++   does pass_m68k_free_regs::do_extend.  For move.l d1,d0, when d1 is not used
++   after it:
++
++   - Everything that uses d0 after the copy can use d1, when that is all in the
++     same block and d1 is free there.
++   - Everything that makes the value in d1 can do so in d0, when that is all in
++     the same block and d0 is free there.
++   - When d1 gets another value soon, both registers can change places until
++     both are free.  */
++
++class m68k_coalesce
++{
++public:
++  bool run (basic_block);
++
++private:
++  auto_vec<rtx_insn *> m_insns;
++  /* What an instruction uses, sets, or leaves alone but has a value.  */
++  auto_vec<HARD_REG_SET> m_busy, m_live_after;
++
++  bool rename (rtx_insn *, unsigned, unsigned, bool, bool, bool = false);
++  int forward (int, unsigned, unsigned);
++  int backward (int, unsigned, unsigned);
++  int exchange (int, unsigned, unsigned);
++};
++
++/* Queue the changes that make INSN use register NEW_REGNO instead of
++   OLD_REGNO, in what it reads if SRC and what it writes if DEST.  Return false
++   if that is not possible.  With BOTH, also the other way around.  */
++
++bool
++m68k_coalesce::rename (rtx_insn *insn, unsigned old_regno, unsigned new_regno,
++		       bool src, bool dest, bool both)
++{
++  if (CALL_P (insn) || RTX_FRAME_RELATED_P (insn)
++      || asm_noperands (PATTERN (insn)) >= 0
++      || GET_CODE (PATTERN (insn)) == ASM_INPUT
++      || find_reg_note (insn, REG_INC, NULL_RTX))
++    return false;
++
++  rtx set = single_set (insn);
++  rtx *whole = NULL;
++  if (set && REG_P (SET_DEST (set)) && REGNO (SET_DEST (set)) == old_regno)
++    whole = &SET_DEST (set);
++  /* Reading and writing are only apart in a simple set.  */
++  if (!src || !dest)
++    if (!whole || GET_CODE (PATTERN (insn)) != SET)
++      return false;
++
++  const int before = num_validated_changes ();
++  subrtx_ptr_iterator::array_type array;
++  FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (insn), NONCONST)
++    {
++      rtx *loc = *iter;
++      if (!REG_P (*loc))
++	continue;
++      if (both && IN_RANGE (new_regno, REGNO (*loc), END_REGNO (*loc) - 1))
++	{
++	  if (REG_NREGS (*loc) != 1)
++	    return false;
++	  validate_change (insn, loc, gen_rtx_REG (GET_MODE (*loc), old_regno),
++			   true);
++	  continue;
++	}
++      if (!IN_RANGE (old_regno, REGNO (*loc), END_REGNO (*loc) - 1))
++	continue;
++      if (REG_NREGS (*loc) != 1
++	  || !targetm.hard_regno_mode_ok (new_regno, GET_MODE (*loc)))
++	return false;
++      if (loc == whole ? dest : src)
++	validate_change (insn, loc, gen_rtx_REG (GET_MODE (*loc), new_regno),
++			 true);
++    }
++  return verify_changes (before);
++}
++
++/* Use register X for the value that instruction COPY puts in Y.  Return the
++   last instruction that needs it, or -1 if it is not possible.  */
++
++int
++m68k_coalesce::forward (int copy, unsigned x, unsigned y)
++{
++  rtx reg = gen_rtx_REG (SImode, y);
++  rtx other = gen_rtx_REG (SImode, x);
++
++  for (unsigned i = copy + 1; i < m_insns.length (); i++)
++    {
++      rtx_insn *insn = m_insns[i];
++      if (!insn)
++	continue;
++      /* An argument has to be in its register.  */
++      if (CALL_P (insn) && find_regno_fusage (insn, USE, y))
++	return -1;
++      rtx set = single_set (insn);
++      const int before = num_validated_changes ();
++
++      /* The end of the value: Y gets another one.  */
++      if (set && REG_P (SET_DEST (set)) && REGNO (SET_DEST (set)) == y
++	  && REG_NREGS (SET_DEST (set)) == 1
++	  && !TEST_HARD_REG_BIT (m_busy[i], x))
++	{
++	  if (!m68k_mentions_p (reg, SET_SRC (set))
++	      && GET_CODE (PATTERN (insn)) == SET)
++	    return i;
++	  if (rename (insn, y, x, true, false))
++	    return i;
++	  cancel_changes (before);
++	}
++
++      const bool used = m68k_mentions_p (reg, PATTERN (insn));
++      const bool last = !TEST_HARD_REG_BIT (m_live_after[i], y);
++      if (TEST_HARD_REG_BIT (m_busy[i], x)
++	  /* The last one can put its result in X.  */
++	  && !(last && used && GET_CODE (PATTERN (insn)) == SET
++	       && REG_P (SET_DEST (set)) && REGNO (SET_DEST (set)) == x
++	       && REG_NREGS (SET_DEST (set)) == 1
++	       && !m68k_mentions_p (other, SET_SRC (set))
++	       && !TEST_HARD_REG_BIT (m_live_after[i - 1], x)))
++	return -1;
++      if (used && !rename (insn, y, x, true, true))
++	return -1;
++      if (last)
++	/* A call can use it without having it in the pattern.  */
++	return used ? i : -1;
++    }
++  return -1;
++}
++
++/* Use register Y for the value that instruction COPY takes from X.  Return the
++   first instruction that makes it, or -1 if it is not possible.  */
++
++int
++m68k_coalesce::backward (int copy, unsigned x, unsigned y)
++{
++  rtx reg = gen_rtx_REG (SImode, x);
++
++  for (int i = copy - 1; i >= 0; i--)
++    {
++      rtx_insn *insn = m_insns[i];
++      if (!insn)
++	continue;
++      if (JUMP_P (insn)
++	  || (CALL_P (insn) && find_regno_fusage (insn, USE, x)))
++	return -1;
++      rtx set = single_set (insn);
++      const int before = num_validated_changes ();
++
++      /* The start of the value.  Y can be used to make it.  */
++      if (set && REG_P (SET_DEST (set)) && REGNO (SET_DEST (set)) == x
++	  && REG_NREGS (SET_DEST (set)) == 1
++	  && !m68k_mentions_p (reg, SET_SRC (set))
++	  && !TEST_HARD_REG_BIT (m_live_after[i], y))
++	{
++	  if (rename (insn, x, y, false, true))
++	    return i;
++	  cancel_changes (before);
++	}
++
++      if (TEST_HARD_REG_BIT (m_busy[i], y))
++	return -1;
++      if (m68k_mentions_p (reg, PATTERN (insn))
++	  && !rename (insn, x, y, true, true))
++	return -1;
++    }
++  return -1;
++}
++
++/* Exchange X and Y after instruction COPY, which copies X to Y.  Return the
++   last instruction that is changed, or -1 if it is not possible.  */
++
++int
++m68k_coalesce::exchange (int copy, unsigned x, unsigned y)
++{
++  rtx reg_x = gen_rtx_REG (SImode, x), reg_y = gen_rtx_REG (SImode, y);
++
++  for (unsigned i = copy + 1; i < m_insns.length (); i++)
++    {
++      rtx_insn *insn = m_insns[i];
++      if (!insn)
++	continue;
++      if (CALL_P (insn))
++	return -1;
++      if ((m68k_mentions_p (reg_x, PATTERN (insn))
++	   || m68k_mentions_p (reg_y, PATTERN (insn)))
++	  && !rename (insn, y, x, true, true, true))
++	return -1;
++      if (!TEST_HARD_REG_BIT (m_live_after[i], x)
++	  && !TEST_HARD_REG_BIT (m_live_after[i], y))
++	return i;
++    }
++  return -1;
++}
++
++/* Do it in BB.  Return true if something changed.  */
++
++bool
++m68k_coalesce::run (basic_block bb)
++{
++  auto copy_p = [] (rtx_insn *insn)
++    {
++      rtx set = PATTERN (insn);
++      return (NONJUMP_INSN_P (insn) && !RTX_FRAME_RELATED_P (insn)
++	      && GET_CODE (set) == SET
++	      && REG_P (SET_DEST (set)) && REG_P (SET_SRC (set))
++	      && REGNO (SET_DEST (set)) < SP_REG
++	      && REGNO (SET_SRC (set)) < SP_REG
++	      && REG_NREGS (SET_DEST (set)) == 1);
++    };
++  rtx_insn *insn;
++  bool any = false, changed = false;
++
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn))
++      {
++	any |= copy_p (insn);
++	m_insns.safe_push (insn);
++      }
++  if (!any)
++    return false;
++
++  m_busy.safe_grow_cleared (m_insns.length ());
++  m_live_after.safe_grow_cleared (m_insns.length ());
++  auto_bitmap live;
++  bitmap_copy (live, df_get_live_out (bb));
++  df_simulate_initialize_backwards (bb, live);
++  for (int i = m_insns.length () - 1; i >= 0; i--)
++    {
++      HARD_REG_SET set;
++      df_ref ref;
++      CLEAR_HARD_REG_SET (set);
++      for (unsigned r = 0; r < SP_REG; r++)
++	if (REGNO_REG_SET_P (live, r))
++	  SET_HARD_REG_BIT (set, r);
++      m_live_after[i] = set;
++      FOR_EACH_INSN_DEF (ref, m_insns[i])
++	if (DF_REF_REGNO (ref) < SP_REG)
++	  SET_HARD_REG_BIT (set, DF_REF_REGNO (ref));
++      if (CALL_P (m_insns[i]))
++	for (unsigned r = 0; r < SP_REG; r++)
++	  if (call_used_regs[r])
++	    SET_HARD_REG_BIT (set, r);
++      df_simulate_one_insn_backwards (bb, m_insns[i], live);
++      for (unsigned r = 0; r < SP_REG; r++)
++	if (REGNO_REG_SET_P (live, r))
++	  SET_HARD_REG_BIT (set, r);
++      m_busy[i] = set;
++    }
++
++  for (unsigned i = 0; i < m_insns.length (); i++)
++    {
++      if (!m_insns[i] || !copy_p (m_insns[i]))
++	continue;
++      rtx set = PATTERN (m_insns[i]);
++      unsigned x = REGNO (SET_SRC (set)), y = REGNO (SET_DEST (set));
++      if (x == y || DATA_REGNO_P (x) != DATA_REGNO_P (y)
++	  || TEST_HARD_REG_BIT (m_live_after[i], x)
++	  || fixed_regs[x] || fixed_regs[y]
++	  || global_regs[x] || global_regs[y]
++	  || (frame_pointer_needed && (x == HARD_FRAME_POINTER_REGNUM
++				       || y == HARD_FRAME_POINTER_REGNUM)))
++	continue;
++
++      unsigned keep = x, first = i;
++      bool both = false;
++      int last = forward (i, x, y);
++      if (last < 0 || !apply_change_group ())
++	{
++	  cancel_changes (0);
++	  keep = y;
++	  last = i;
++	  int start = backward (i, x, y);
++	  if (start >= 0 && apply_change_group ())
++	    first = start;
++	  else
++	    {
++	      cancel_changes (0);
++	      keep = x;
++	      last = exchange (i, x, y);
++	      if (last < 0 || !apply_change_group ())
++		{
++		  cancel_changes (0);
++		  continue;
++		}
++	      both = true;
++	    }
++	}
++
++      if (dump_file)
++	fprintf (dump_file, "copy in insn %d not needed, all in register %u\n",
++		 INSN_UID (m_insns[i]), keep);
++      changed = true;
++
++      /* What a debugger knows of both registers is gone.  */
++      for (insn = m_insns[first]; insn != m_insns[last];
++	   insn = NEXT_INSN (insn))
++	if (DEBUG_BIND_INSN_P (insn)
++	    && (m68k_mentions_p (gen_rtx_REG (SImode, x),
++				 INSN_VAR_LOCATION_LOC (insn))
++		|| m68k_mentions_p (gen_rtx_REG (SImode, y),
++				    INSN_VAR_LOCATION_LOC (insn))))
++	  {
++	    INSN_VAR_LOCATION_LOC (insn) = gen_rtx_UNKNOWN_VAR_LOC ();
++	    df_insn_rescan (insn);
++	  }
++
++      for (unsigned j = first; j <= (unsigned) last; j++)
++	{
++	  if (!m_insns[j])
++	    {
++	      SET_HARD_REG_BIT (m_busy[j], keep);
++	      SET_HARD_REG_BIT (m_live_after[j], keep);
++	      continue;
++	    }
++	  for (unsigned r : { x, y })
++	    {
++	      if (rtx note = find_regno_note (m_insns[j], REG_DEAD, r))
++		remove_note (m_insns[j], note);
++	      if (rtx note = find_regno_note (m_insns[j], REG_UNUSED, r))
++		remove_note (m_insns[j], note);
++	    }
++	  remove_reg_equal_equiv_notes (m_insns[j]);
++	  df_insn_rescan (m_insns[j]);
++	  SET_HARD_REG_BIT (m_busy[j], keep);
++	  if (j != (unsigned) last || keep == y)
++	    SET_HARD_REG_BIT (m_live_after[j], keep);
++	  if (both)
++	    {
++	      SET_HARD_REG_BIT (m_busy[j], y);
++	      if (j != (unsigned) last)
++		SET_HARD_REG_BIT (m_live_after[j], y);
++	    }
++	}
++      delete_insn (m_insns[i]);
++      m_insns[i] = NULL;
++    }
++  return changed;
++}
++
 +const pass_data pass_data_m68k_free_regs =
 +{
 +  RTL_PASS, "m68k_free_regs", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
@@ -342,6 +1755,16 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +void
 +pass_m68k_free_regs::find_uses (rtx_insn *insn, int position)
 +{
++  /* A function.  jsr (a2) takes 4 cycles less than jsr _function.  */
++  if (CALL_P (insn) && !SIBLING_CALL_P (insn))
++    {
++      rtx call = get_call_rtx_from (insn);
++      if (call && GET_CODE (XEXP (XEXP (call, 0), 0)) == SYMBOL_REF)
++	add_use (XEXP (XEXP (call, 0), 0), 0,
++		 { insn, &XEXP (call, 0), position, 0, 4, QImode });
++      return;
++    }
++
 +  if (CALL_P (insn) || RTX_FRAME_RELATED_P (insn)
 +      || asm_noperands (PATTERN (insn)) >= 0)
 +    return;
@@ -505,7 +1928,9 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +    return use->gain;
 +  if (!IN_RANGE (use->offset - base, -32768, 32767))
 +    return -1000;
-+  return use->offset == base ? 8 : 4;
++  if (use->offset != base)
++    return CALL_P (use->insn) ? -1000 : 4;
++  return use->gain;
 +}
 +
 +/* Find the register and the range of uses of V that gain the most.  BUSY has
@@ -646,7 +2071,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +	  if (CALL_P (insns[i]) || JUMP_P (insns[i]))
 +	    break;
 +	  rtx reg = gen_rtx_REG (SImode, y);
-+	  if (!reg_mentioned_p (reg, PATTERN (insns[i])))
++	  if (!m68k_mentions_p (reg, PATTERN (insns[i])))
 +	    continue;
 +	  if (asm_noperands (PATTERN (insns[i])) >= 0
 +	      || GET_CODE (PATTERN (insns[i])) == ASM_INPUT)
@@ -662,6 +2087,8 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +		{
 +		  /* A copy of a wider register is one of the part too.  */
 +		  if (REG_P (src) && REGNO (src) != y
++		      && REG_NREGS (src) == 1
++		      && REG_NREGS (SET_DEST (set)) == 1
 +		      && (mode == HImode || DATA_REG_P (src))
 +		      && REGNO (src) <= SP_REG
 +		      && GET_MODE_SIZE (GET_MODE (src))
@@ -712,7 +2139,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      for (unsigned i = start; i < i0; i++)
 +	{
 +	  if (!insns[i]
-+	      || !reg_mentioned_p (gen_rtx_REG (SImode, y),
++	      || !m68k_mentions_p (gen_rtx_REG (SImode, y),
 +				   PATTERN (insns[i])))
 +	    continue;
 +	  rtx set = plain_set (insns[i]);
@@ -756,7 +2183,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      if (!use_y)
 +	for (insn = insns[start]; insn != insns[i0]; insn = NEXT_INSN (insn))
 +	  if (DEBUG_BIND_INSN_P (insn)
-+	      && reg_mentioned_p (gen_rtx_REG (SImode, y),
++	      && m68k_mentions_p (gen_rtx_REG (SImode, y),
 +				  INSN_VAR_LOCATION_LOC (insn)))
 +	    {
 +	      INSN_VAR_LOCATION_LOC (insn) = gen_rtx_UNKNOWN_VAR_LOC ();
@@ -1043,6 +2470,16 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  if (changed)
 +    df_analyze ();
 +  changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    if (m68k_coalesce ().run (bb))
++      changed = true;
++  if (changed)
++    df_analyze ();
++  if (m68k_narrow ().run ())
++    df_analyze ();
++  if (m68k_demand ().run ())
++    df_analyze ();
++  changed = false;
 +  loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
 +  calculate_dominance_info (CDI_DOMINATORS);
 +  for (auto loop : loops_list (cfun, LI_ONLY_INNERMOST))
@@ -1214,14 +2651,15 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      /* A call can use it, and changes a0 and a1.  */
 +      if (CALL_P (insn))
 +	{
-+	  bool used = (reg_mentioned_p (reg, PATTERN (insn))
++	  bool used = (m68k_mentions_p (reg, PATTERN (insn))
 +		       || find_reg_fusage (insn, USE, reg));
 +	  do_region (reg, refs, adds, total,
-+		     !used && call_used_regs[regno]);
++		     !used && (insn_callee_abi (insn)
++			       .clobbers_full_reg_p (regno)));
 +	  restart ();
 +	  continue;
 +	}
-+      if (!reg_mentioned_p (reg, PATTERN (insn))
++      if (!m68k_mentions_p (reg, PATTERN (insn))
 +	  && !reg_set_p (reg, insn))
 +	continue;
 +
@@ -1248,7 +2686,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +	{
 +	  rtx *loc = *iter;
 +	  rtx x = *loc;
-+	  if (REG_P (x) && REGNO (x) == regno)
++	  if (REG_P (x) && m68k_mentions_p (reg, x))
 +	    uses++;
 +	  if (!MEM_P (x))
 +	    continue;
@@ -1282,7 +2720,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      refs.truncate (first);
 +      do_region (reg, refs, adds, total,
 +		 uses == 1 && set && rtx_equal_p (SET_DEST (set), reg)
-+		 && !reg_mentioned_p (reg, SET_SRC (set)));
++		 && !m68k_mentions_p (reg, SET_SRC (set)));
 +      restart ();
 +    }
 +  do_region (reg, refs, adds, total,
@@ -1321,14 +2759,23 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +static bool
 +m68k_can_use_doloop_p (const widest_int &iterations,
 +		       const widest_int &iterations_max,
-+		       unsigned int loop_depth, bool)
++		       unsigned int, bool)
 +{
 +  const widest_int &most = iterations != 0 ? iterations : iterations_max;
 +
 +  m68k_doloop_max = 0;
 +  if (most != 0 && wi::leu_p (most, 65535))
 +    m68k_doloop_max = most.to_shwi ();
-+  return loop_depth == 1;
++  return true;
++}
++
++/* Implement TARGET_INVALID_WITHIN_DOLOOP.  The counter of dbra is a normal
++   register, so there can be calls and computed jumps in the loop.  */
++
++static const char *
++m68k_invalid_within_doloop (const rtx_insn *)
++{
++  return NULL;
 +}
 +
 +/* Generate the jump at the end of a counted loop.  Return false if the loop
@@ -1366,30 +2813,58 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +   free.  The generic code checks the rest.  */
 +
 +static bool
-+m68k_predict_doloop_p (class loop *loop)
++m68k_predict_doloop_p (class loop *)
 +{
-+  if (!TUNE_68000_10 || TARGET_COLDFIRE || loop->inner)
-+    return false;
-+
-+  basic_block *body = get_loop_body (loop);
-+  bool ok = true;
-+  for (unsigned i = 0; ok && i < loop->num_nodes; i++)
-+    for (gimple_stmt_iterator gsi = gsi_start_bb (body[i]);
-+	 ok && !gsi_end_p (gsi); gsi_next (&gsi))
-+      if (is_gimple_call (gsi_stmt (gsi))
-+	  && !gimple_call_internal_p (gsi_stmt (gsi))
-+	  && !is_inexpensive_builtin (gimple_call_fndecl (gsi_stmt (gsi))))
-+	ok = false;
-+  free (body);
-+  return ok;
++  return TUNE_68000_10 && !TARGET_COLDFIRE;
 +}
 +
  /* Implement TARGET_LRA_P.  */
  
  static bool
+diff -ru a/gcc/config/m68k/m68k.h b/gcc/config/m68k/m68k.h
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -487,16 +487,29 @@
+    XXX This macro is m68k specific and used only for m68kemb.h.  */
+ #define NEEDS_UNTYPED_CALL 0
+ 
+-/* On the m68k, all arguments are usually pushed on the stack.  */
+-#define FUNCTION_ARG_REGNO_P(N) 0
++/* On the 68000, a register for the address of a function is only worth it if
++   it is free.  pass_m68k_free_regs does that.  */
++#define NO_FUNCTION_CSE TUNE_68000_10
++
++/* Arguments are pushed on the stack, except those of local functions and with
++   the "regparm" attribute.  See m68k_init_cumulative_args.  */
++#define FUNCTION_ARG_REGNO_P(N) \
++  (IN_RANGE (N, D0_REG, D0_REG + 1) || IN_RANGE (N, A0_REG, A1_REG))
+ 
+-/* On the m68k, this is a single integer, which is a number of bytes
+-   of arguments scanned so far.  */
+-#define CUMULATIVE_ARGS int
++#ifndef USED_FOR_TARGET
++/* The arguments scanned so far.  */
++struct m68k_args
++{
++  /* The bytes on the stack.  */
++  int bytes;
++  /* The registers that are still free for arguments, one bit each.  */
++  unsigned int free_regs;
++};
++#endif
++#define CUMULATIVE_ARGS struct m68k_args
+ 
+-/* On the m68k, the offset starts at 0.  */
+-#define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, INDIRECT, N_NAMED_ARGS) \
+- ((CUM) = 0)
++#define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, FNDECL, N_NAMED_ARGS) \
++  m68k_init_cumulative_args (&(CUM), (FNTYPE), (FNDECL))
+ 
+ #define FUNCTION_PROFILER(FILE, LABELNO)  \
+   asm_fprintf (FILE, "\tlea %LLP%d,%Ra0\n\tjsr mcount\n", (LABELNO))
 diff -ru a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
---- a/gcc/config/m68k/m68k.md	2026-12-28 22:09:08.209263761 +0100
-+++ b/gcc/config/m68k/m68k.md	2026-12-28 22:27:29.119161316 +0100
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
 @@ -116,6 +116,9 @@
     (UNSPEC_TIE 5)
     (UNSPEC_RELOC16 6)
@@ -1511,7 +2986,7 @@ diff -ru a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
  ;; Two dbra patterns that use REG_NOTES info generated by strength_reduce.
  
  (define_insn "*dbge_hi"
-@@ -6870,3 +6937,238 @@
+@@ -6870,3 +6937,274 @@
     (set (pc) (if_then_else (match_op_dup 1 [(subreg:HI (match_dup 0) 2) (const_int 0)])
  			   (match_dup 2) (match_dup 3)))]
    "")
@@ -1602,6 +3077,42 @@ diff -ru a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
 +		     UNSPEC_HIGH_BYTE)))]
 +  "TUNE_68000_10"
 +  "move%.w %1,%-\;moveq #0,%0\;move%.b %+,%0")
++
++;; Two add.w take 8 cycles and lsl.w #2 takes 10
++(define_mode_iterator SHORT [QI HI])
++
++(define_peephole2
++  [(set (match_operand:SHORT 0 "register_operand" "")
++	(ashift:SHORT (match_dup 0) (const_int 2)))]
++  "TUNE_68000_10 && DATA_REG_P (operands[0]) && optimize_insn_for_speed_p ()"
++  [(set (match_dup 0) (plus:SHORT (match_dup 0) (match_dup 0)))
++   (set (match_dup 0) (plus:SHORT (match_dup 0) (match_dup 0)))])
++
++;; p++ where the old value is used too.  Changing it in memory saves a register
++;; and 4 cycles.
++(define_mode_iterator INTREG [QI HI SI])
++(define_code_iterator MEMOP [plus minus and ior])
++
++(define_peephole2
++  [(set (match_operand:INTREG 0 "register_operand" "")
++	(match_operand:INTREG 1 "memory_operand" ""))
++   (set (match_operand:INTREG 2 "register_operand" "") (match_dup 0))
++   (set (match_dup 2)
++	(MEMOP:INTREG (match_dup 2)
++		      (match_operand:INTREG 3 "nonmemory_operand" "")))
++   (set (match_dup 1) (match_dup 2))]
++  "TUNE_68000_10 && DATA_REG_P (operands[0]) && DATA_REG_P (operands[2])
++   && REGNO (operands[0]) != REGNO (operands[2])
++   && (CONST_INT_P (operands[3])
++       || (DATA_REG_P (operands[3])
++	   && REGNO (operands[3]) != REGNO (operands[0])
++	   && REGNO (operands[3]) != REGNO (operands[2])))
++   && !side_effects_p (operands[1])
++   && !reg_overlap_mentioned_p (operands[0], operands[1])
++   && !reg_overlap_mentioned_p (operands[2], operands[1])
++   && peep2_reg_dead_p (4, operands[2])"
++  [(set (match_dup 0) (match_dup 1))
++   (set (match_dup 1) (MEMOP:INTREG (match_dup 1) (match_dup 3)))])
 +
 +;; A mask in 8 bits before one in 32 bits that keeps no other bits
 +(define_peephole2
@@ -1750,9 +3261,23 @@ diff -ru a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
 +  operands[1] = GEN_INT (INTVAL (operands[1]));
 +  operands[5] = gen_int_mode (HOST_WIDE_INT_M1U << INTVAL (operands[1]), HImode);
 +})
+diff -ru a/gcc/config/m68k/m68k.opt b/gcc/config/m68k/m68k.opt
+--- a/gcc/config/m68k/m68k.opt
++++ b/gcc/config/m68k/m68k.opt
+@@ -175,6 +175,10 @@
+ Target Mask(SEP_DATA)
+ Enable separate data segment.
+ 
++mlocal-regparm
++Target Var(TARGET_LOCAL_REGPARM) Init(1)
++Pass arguments in registers to functions that are only called from this file.
++
+ mshared-library-id=
+ Target RejectNegative Joined UInteger
+ ID of shared library to build.
 diff -ru a/gcc/config/m68k/m68k-protos.h b/gcc/config/m68k/m68k-protos.h
---- a/gcc/config/m68k/m68k-protos.h	2026-12-28 22:09:08.208245040 +0100
-+++ b/gcc/config/m68k/m68k-protos.h	2026-12-28 22:27:29.119257921 +0100
+--- a/gcc/config/m68k/m68k-protos.h
++++ b/gcc/config/m68k/m68k-protos.h
 @@ -38,6 +38,9 @@
  extern const char *output_scc_di (rtx, rtx, rtx, rtx);
  extern const char *output_addsi3 (rtx *);
@@ -1763,3 +3288,13 @@ diff -ru a/gcc/config/m68k/m68k-protos.h b/gcc/config/m68k/m68k-protos.h
  extern const char *output_iorsi3 (rtx *);
  extern const char *output_xorsi3 (rtx *);
  extern const char *output_call (rtx);
+@@ -112,6 +115,9 @@
+ extern const char *m68k_cpp_cpu_family (const char *);
+ extern void init_68881_table (void);
+ extern rtx m68k_legitimize_call_address (rtx);
++#ifdef TREE_CODE
++extern void m68k_init_cumulative_args (CUMULATIVE_ARGS *, tree, tree);
++#endif
+ extern rtx m68k_legitimize_sibcall_address (rtx);
+ extern int m68k_hard_regno_rename_ok(unsigned int, unsigned int);
+ extern poly_int64 m68k_push_rounding (poly_int64);
