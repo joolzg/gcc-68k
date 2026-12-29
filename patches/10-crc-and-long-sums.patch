@@ -1,0 +1,172 @@
+A reversed CRC uses a reversed table, instead of reversing all bits before and after a
+normal one.  Long sums are not delayed until their end, which kept every part of them in a
+register.  Also fixes a crash of the compiler that
+our inline 16 bit division could cause when registers ran out.
+
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -14728,6 +14728,69 @@
+     reflect_8_bit_value (op);
+ }
+ 
++/* Return the lowest BITS bits of VALUE in reversed order.  */
++
++static unsigned HOST_WIDE_INT
++reflect_constant (unsigned HOST_WIDE_INT value, unsigned bits)
++{
++  unsigned HOST_WIDE_INT result = 0;
++  for (unsigned i = 0; i < bits; i++)
++    if ((value >> i) & 1)
++      result |= HOST_WIDE_INT_1U << (bits - 1 - i);
++  return result;
++}
++
++/* Generate reversed CRC code with a reversed table, so that neither CRC nor
++   DATA has to be reflected:
++
++     for (int i = 0; i < data_bit_size / 8; i++)
++       crc = (crc >> 8) ^ table[(crc ^ (data >> (i * 8))) & 0xFF];  */
++
++static void
++calculate_reversed_table_CRC (rtx *crc, rtx data, unsigned HOST_WIDE_INT polynom,
++			      machine_mode data_mode)
++{
++  machine_mode mode = GET_MODE (*crc);
++  unsigned crc_bits = GET_MODE_BITSIZE (mode).to_constant ();
++  unsigned data_size = GET_MODE_SIZE (data_mode).to_constant ();
++  tree type = make_unsigned_type (crc_bits);
++  vec<tree, va_gc> *values;
++  vec_alloc (values, 0x100);
++  for (unsigned i = 0; i < 0x100; i++)
++    vec_safe_push (values, build_int_cstu (type, reflect_constant
++      (calculate_crc (reflect_constant (i, 8), polynom, crc_bits), crc_bits)));
++  tree array = build_array_type (type, build_index_type (size_int (0xff)));
++  rtx mem = output_constant_def (build_constructor_from_vec (array, values), 1);
++  rtx table = force_reg (Pmode, XEXP (mem, 0));
++
++  for (unsigned i = 0; i < data_size; i++)
++    {
++      *crc = force_reg (mode, *crc);
++      rtx byte = data;
++      if (i)
++	byte = expand_shift (RSHIFT_EXPR, data_mode, data, i * 8, NULL_RTX, 1);
++      byte = expand_binop (QImode, xor_optab,
++			   force_reg (QImode, gen_lowpart (QImode, *crc)),
++			   force_reg (QImode, gen_lowpart (QImode, byte)),
++			   NULL_RTX, 1, OPTAB_LIB_WIDEN);
++      rtx index = convert_to_mode (Pmode, byte, 1);
++      index = expand_shift (LSHIFT_EXPR, Pmode, index,
++			    exact_log2 (crc_bits / 8), NULL_RTX, 0);
++      rtx element = gen_rtx_MEM (mode, gen_rtx_PLUS (Pmode, index, table));
++      set_mem_align (element, crc_bits);
++      MEM_READONLY_P (element) = 1;
++      element = force_reg (mode, validize_mem (element));
++      if (crc_bits == 8)
++	*crc = element;
++      else
++	{
++	  rtx high = expand_shift (RSHIFT_EXPR, mode, *crc, 8, NULL_RTX, 1);
++	  *crc = expand_binop (mode, xor_optab, high, element, NULL_RTX, 1,
++			       OPTAB_LIB_WIDEN);
++	}
++    }
++}
++
+ /* Generate table-based reversed CRC code for the given CRC, INPUT_DATA and
+    the POLYNOMIAL (without leading 1).
+ 
+@@ -14759,6 +14822,16 @@
+ 
+   rtx crc = gen_reg_rtx (crc_mode);
+   convert_move (crc, op1, 0);
++
++  /* Without a fast instruction to reflect bits, reflect the table.  */
++  if (gen_reflecting_code == generate_reflecting_code_standard)
++    {
++      rtx input = gen_reg_rtx (data_mode);
++      convert_move (input, op2, 0);
++      calculate_reversed_table_CRC (&crc, input, UINTVAL (op3), data_mode);
++      convert_move (op0, crc, 0);
++      return;
++    }
+   gen_reflecting_code (&crc);
+ 
+   rtx data = gen_reg_rtx (data_mode);
+--- a/gcc/tree-ssa-ter.cc
++++ b/gcc/tree-ssa-ter.cc
+@@ -436,6 +436,39 @@
+ }
+ 
+ 
++/* Return true if STMT adds two registers and its result is only used some
++   statements later, by another addition.  Doing it there needs two registers
++   until then instead of one, and in a long sum they add up.  */
++
++static bool
++delays_addition_p (gimple *stmt)
++{
++  use_operand_p use_p;
++  gimple *use_stmt;
++
++  if (!is_gimple_assign (stmt)
++      || gimple_assign_rhs_code (stmt) != PLUS_EXPR
++      || !INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_lhs (stmt)))
++      || TREE_CODE (gimple_assign_rhs1 (stmt)) != SSA_NAME
++      || TREE_CODE (gimple_assign_rhs2 (stmt)) != SSA_NAME
++      || !single_imm_use (gimple_assign_lhs (stmt), &use_p, &use_stmt)
++      || !is_gimple_assign (use_stmt)
++      || gimple_assign_rhs_code (use_stmt) != PLUS_EXPR
++      || gimple_bb (use_stmt) != gimple_bb (stmt))
++    return false;
++
++  gimple_stmt_iterator gsi = gsi_for_stmt (stmt);
++  for (int n = 0; ; n++)
++    {
++      gsi_next_nondebug (&gsi);
++      if (gsi_end_p (gsi) || gsi_stmt (gsi) == use_stmt)
++	return false;
++      if (n >= 2)
++	return true;
++    }
++}
++
++
+ /* Create an expression entry for a replaceable expression.  */
+ 
+ static void
+@@ -588,7 +621,8 @@
+       if (is_gimple_debug (stmt))
+ 	continue;
+ 
+-      stmt_replaceable = ter_is_replaceable_p (stmt);
++      stmt_replaceable = ter_is_replaceable_p (stmt)
++			 && !delays_addition_p (stmt);
+ 
+       /* Determine if this stmt finishes an existing expression.  */
+       FOR_EACH_SSA_TREE_OPERAND (use, stmt, iter, SSA_OP_USE)
+--- a/gcc/reload.cc
++++ b/gcc/reload.cc
+@@ -1120,9 +1120,11 @@
+ 	  && LOAD_EXTEND_OP (GET_MODE (in)) == UNKNOWN
+ 	  && MEM_P (in))
+ 	/* This is supposed to happen only for paradoxical subregs made by
+-	   combine.cc.  (SUBREG (MEM)) isn't supposed to occur other ways.  */
+-	gcc_assert (known_le (GET_MODE_SIZE (GET_MODE (in)),
+-			      GET_MODE_SIZE (inmode)));
++	   combine.cc.  (SUBREG (MEM)) isn't supposed to occur other ways.
++	   With STRICT_LOW, the rest of the memory has to be loaded too.  */
++	gcc_assert (strict_low
++		    || known_le (GET_MODE_SIZE (GET_MODE (in)),
++				 GET_MODE_SIZE (inmode)));
+ 
+       inmode = GET_MODE (in);
+     }
+@@ -1208,7 +1210,7 @@
+ #endif
+       outloc = &SUBREG_REG (out);
+       out = *outloc;
+-      gcc_assert (WORD_REGISTER_OPERATIONS || !MEM_P (out)
++      gcc_assert (WORD_REGISTER_OPERATIONS || !MEM_P (out) || strict_low
+ 		  || known_le (GET_MODE_SIZE (GET_MODE (out)),
+ 			       GET_MODE_SIZE (outmode)));
+       outmode = GET_MODE (out);

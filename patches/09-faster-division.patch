@@ -1,0 +1,153 @@
+The 32 bit division routines divide once instead of twice when that is enough, need no
+stack for registers, and get the remainder of a 16 bit divisor without a multiplication.
+
+--- a/libgcc/config/m68k/lb1sf68.S
++++ b/libgcc/config/m68k/lb1sf68.S
+@@ -466,30 +466,56 @@
+ SYM (__udivsi3):
+ SYM (__udivsi3_internal):
+ #ifndef __mcoldfire__
+-	movel	d2, sp@-
+-	movel	sp@(12), d1	/* d1 = divisor */
+-	movel	sp@(8), d0	/* d0 = dividend */
+-
++	movel	sp@(8), d1	/* d1 = divisor */
++	.globl	SYM (__udivsi3_loaded)
++	.hidden	SYM (__udivsi3_loaded)
++SYM (__udivsi3_loaded):		/* also from __divsi3, with the divisor in d1 */
+ 	cmpl	IMM (0x10000), d1 /* divisor >= 2 ^ 16 ?   */
+ 	jcc	L3		/* then try next algorithm */
+-	movel	d0, d2
+-	clrw	d2
+-	swap	d2
+-	divu	d1, d2          /* high quotient in lower word */
+-	movew	d2, d0		/* save high quotient */
++	moveq	IMM (0), d0
++	movew	sp@(4), d0	/* high word of the dividend */
++	cmpw	d1, d0
++	jcc	L1
++/* The high quotient is 0, so one division is enough.  */
++	swap	d0
++	movew	sp@(6), d0
++	divu	d1, d0
+ 	swap	d0
+-	movew	sp@(10), d2	/* get low dividend + high rest */
+-	divu	d1, d2		/* low quotient */
+-	movew	d2, d0
+-	jra	L6
+-
+-L3:	movel	d1, d2		/* use d2 as divisor backup */
+-L4:	lsrl	IMM (1), d1	/* shift divisor */
+-	lsrl	IMM (1), d0	/* shift dividend */
+-	cmpl	IMM (0x10000), d1 /* still divisor >= 2 ^ 16 ?  */
+-	jcc	L4
++	clrw	d0
++	swap	d0
++	rts
++
++L1:	divu	d1, d0		/* high quotient in lower word */
++	movew	d0, a0		/* save high quotient */
++	movew	sp@(6), d0	/* get low dividend + high rest */
++	divu	d1, d0		/* low quotient */
++	movew	a0, d1
++	swap	d1
++	movew	d0, d1
++	movel	d1, d0
++	rts
++
++/* Count how often to shift until the divisor has 16 bits, and shift once.  */
++L3:	movel	d2, a0		/* cheaper than on the stack */
++	movel	d3, a1
++	movel	d1, d2		/* use d2 as divisor backup */
++	movel	d1, d0
++	swap	d0		/* high word, not 0 */
++	moveq	IMM (0), d3
++	cmpw	IMM (0x100), d0
++	jcs	L4
++	moveq	IMM (8), d3
++	lsrw	IMM (8), d0
++L4:	addqw	IMM (1), d3
++	lsrw	IMM (1), d0
++	jne	L4
++	movel	sp@(4), d0	/* d0 = dividend */
++	lsrl	d3, d1		/* shift divisor */
++	lsrl	d3, d0		/* shift dividend */
+ 	divu	d1, d0		/* now we have 16-bit divisor */
+-	andl	IMM (0xffff), d0 /* mask out divisor, ignore remainder */
++	swap	d0
++	clrw	d0		/* ignore remainder */
++	swap	d0
+ 
+ /* Multiply the 16-bit tentative quotient with the 32-bit divisor.  Because of
+    the operand ranges, this might give a 33-bit product.  If this product is
+@@ -503,11 +529,12 @@
+ 	jne	L5		/* if 17 bits, quotient was too large */
+ 	addl	d2, d1		/* add parts */
+ 	jcs	L5		/* if sum is 33 bits, quotient was too large */
+-	cmpl	sp@(8), d1	/* compare the sum with the dividend */
++	cmpl	sp@(4), d1	/* compare the sum with the dividend */
+ 	jls	L6		/* if sum > dividend, quotient was too large */
+ L5:	subql	IMM (1), d0	/* adjust quotient */
+ 
+-L6:	movel	sp@+, d2
++L6:	movel	a0, d2
++	movel	a1, d3
+ 	rts
+ 
+ #else /* __mcoldfire__ */
+@@ -544,6 +571,14 @@
+ 	.hidden	SYM (__divsi3_internal)
+ SYM (__divsi3):
+ SYM (__divsi3_internal):
++#ifndef __mcoldfire__
++	movel	sp@(8), d1	/* d1 = divisor */
++	jmi	L4
++	tstl	sp@(4)
++	jmi	L4
++	PICJUMP	SYM (__udivsi3_loaded)	/* both positive, the usual case */
++L4:
++#endif
+ 	movel	d2, sp@-
+ 
+ 	moveq	IMM (1), d2	/* sign of result stored in d2 (=1 or =-1) */
+@@ -583,6 +618,26 @@
+ 	.globl	SYM (__umodsi3)
+ SYM (__umodsi3):
+ 	movel	sp@(8), d1	/* d1 = divisor */
++#ifndef __mcoldfire__
++	.globl	SYM (__umodsi3_loaded)
++	.hidden	SYM (__umodsi3_loaded)
++SYM (__umodsi3_loaded):		/* also from __modsi3, with the divisor in d1 */
++	cmpl	IMM (0x10000), d1 /* divisor >= 2 ^ 16 ?   */
++	jcc	L3
++	moveq	IMM (0), d0
++	movew	sp@(4), d0	/* high word of the dividend */
++	cmpw	d1, d0
++	jcs	L1
++	divu	d1, d0		/* only the rest matters */
++	jra	L2
++L1:	swap	d0
++L2:	movew	sp@(6), d0
++	divu	d1, d0
++	clrw	d0
++	swap	d0
++	rts
++L3:
++#endif
+ 	movel	sp@(4), d0	/* d0 = dividend */
+ 	movel	d1, sp@-
+ 	movel	d0, sp@-
+@@ -609,6 +664,13 @@
+ 	.globl	SYM (__modsi3)
+ SYM (__modsi3):
+ 	movel	sp@(8), d1	/* d1 = divisor */
++#ifndef __mcoldfire__
++	jmi	L1
++	tstl	sp@(4)
++	jmi	L1
++	PICJUMP	SYM (__umodsi3_loaded)	/* both positive, the usual case */
++L1:
++#endif
+ 	movel	sp@(4), d0	/* d0 = dividend */
+ 	movel	d1, sp@-
+ 	movel	d0, sp@-

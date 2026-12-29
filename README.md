@@ -17,6 +17,8 @@ It downloads the sources, checks them and applies `patches/`:
 | 06 | Bug in GCC: a register in an address was used before it was loaded |
 | 07 | One division for `n / 10` and `n % 10` together |
 | 08 | Not more addresses in registers than there are, none for `2(a2)` in a loop, and 32 bit stores at even addresses |
+| 09 | 32 bit division in libgcc: one `divu` instead of two where that is enough |
+| 10 | Fast CRC loops, fewer registers for long sums. Fixes a compiler crash that our inline division could cause |
 
 ## Arguments in registers
 
