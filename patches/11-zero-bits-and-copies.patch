@@ -1,0 +1,723 @@
+Known zero bits are used more: a register is cleared once before a loop instead of every
+round, masks that do nothing and copies are removed, x >> 9 to 15 of a word is its high byte
+and a short shift.  A test of an address register uses a free data register.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -7742,8 +7742,10 @@
+     { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
+   unsigned HOST_WIDE_INT value (rtx, machine_mode);
+   unsigned HOST_WIDE_INT sure (rtx, machine_mode);
++  HOST_WIDE_INT count (rtx) const;
+   void update (rtx_insn *);
+   bool change (rtx_insn *, rtx);
++  bool change_shift (rtx_insn *);
+   bool change_jump (rtx_insn *);
+   bool change_range (rtx_insn *, unsigned HOST_WIDE_INT);
+   bool change_clear (rtx_insn *, rtx);
+@@ -7753,6 +7755,23 @@
+ 				      gen_rtx_REG (HImode, REGNO (x))); }
+ };
+ 
++/* The number of bits of a shift by X, or -1.  It can be in a register.  */
++
++HOST_WIDE_INT
++m68k_narrow::count (rtx x) const
++{
++  if (CONST_INT_P (x))
++    return IN_RANGE (INTVAL (x), 0, 31) ? INTVAL (x) : -1;
++  if (REG_P (x) && REGNO (x) < REGS && REG_NREGS (x) == 1)
++    {
++      const unsigned HOST_WIDE_INT all = GET_MODE_MASK (GET_MODE (x));
++      const unsigned HOST_WIDE_INT bits = m_now.bits[REGNO (x)] & all;
++      if (bits == (m_now.sure[REGNO (x)] & all) && bits <= 31)
++	return bits;
++    }
++  return -1;
++}
++
+ /* The bits of X that can be set, at least in MODE.  */
+ 
+ unsigned HOST_WIDE_INT
+@@ -7798,11 +7817,12 @@
+       a = value (XEXP (x, 0), mode);
+       if (GET_CODE (x) == ASHIFTRT && (a & ~(all >> 1)))
+ 	return all;
+-      if (!CONST_INT_P (XEXP (x, 1))
+-	  || !IN_RANGE (INTVAL (XEXP (x, 1)), 0, bits - 1))
+-	return GET_CODE (x) == ASHIFT ? all : ones (a);
+-      return (GET_CODE (x) == ASHIFT ? a << INTVAL (XEXP (x, 1))
+-	      : a >> INTVAL (XEXP (x, 1))) & all;
++      {
++	const HOST_WIDE_INT n = count (XEXP (x, 1));
++	if (!IN_RANGE (n, 0, bits - 1))
++	  return GET_CODE (x) == ASHIFT ? all : ones (a);
++	return (GET_CODE (x) == ASHIFT ? a << n : a >> n) & all;
++      }
+ 
+     default:
+       return all;
+@@ -7928,6 +7948,79 @@
+   return true;
+ }
+ 
++/* move.w Y,X ; asr.l N,X with N from 9 to 15 in a register takes 12 + 2 * N
++   cycles.  When the rest of X is zero, it is the high byte of Y and a shift of
++   8 bits:  move.w Y,-(sp) ; move.b (sp)+,X ; lsr.b #N-8,X.  */
++
++bool
++m68k_narrow::change_shift (rtx_insn *insn)
++{
++  rtx x = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  rtx_insn *next = next_nonnote_nondebug_insn (insn);
++
++  if (!TUNE_68000_10 || GET_CODE (x) != STRICT_LOW_PART
++      || GET_MODE (XEXP (x, 0)) != HImode
++      || !REG_P (XEXP (x, 0)) || !DATA_REG_P (XEXP (x, 0))
++      || !REG_P (src) || REGNO (src) >= SP_REG
++      || !optimize_bb_for_speed_p (BLOCK_FOR_INSN (insn)))
++    return false;
++  const unsigned r = REGNO (XEXP (x, 0));
++
++  /* The number of bits can be loaded between them.  */
++  rtx load = NULL_RTX;
++  for (;;)
++    {
++      if (!next || !NONJUMP_INSN_P (next) || RTX_FRAME_RELATED_P (next)
++	  || BLOCK_FOR_INSN (next) != BLOCK_FOR_INSN (insn)
++	  || GET_CODE (PATTERN (next)) != SET)
++	return false;
++      if (load || !REG_P (SET_DEST (PATTERN (next)))
++	  || !CONST_INT_P (SET_SRC (PATTERN (next)))
++	  || REGNO (SET_DEST (PATTERN (next))) == r)
++	break;
++      load = PATTERN (next);
++      next = next_nonnote_nondebug_insn (next);
++    }
++  rtx to = SET_DEST (PATTERN (next)), shift = SET_SRC (PATTERN (next));
++  if (GET_CODE (to) == STRICT_LOW_PART)
++    to = XEXP (to, 0);
++  if (m_now.bits[r] > 0xff
++      || !REG_P (to) || REGNO (to) != r
++      || !(GET_CODE (shift) == LSHIFTRT
++	   ? GET_MODE (to) == SImode || GET_MODE (to) == HImode
++	   : GET_CODE (shift) == ASHIFTRT && GET_MODE (to) == SImode)
++      || !rtx_equal_p (XEXP (shift, 0), to)
++      || !REG_P (XEXP (shift, 1)) || REGNO (XEXP (shift, 1)) == r)
++    return false;
++  HOST_WIDE_INT n;
++  if (load && REGNO (SET_DEST (load)) == REGNO (XEXP (shift, 1)))
++    n = INTVAL (SET_SRC (load));
++  else
++    n = count (XEXP (shift, 1));
++  if (!IN_RANGE (n, 9, 15))
++    return false;
++
++  rtx byte = gen_rtx_REG (QImode, r);
++  rtx low_byte = gen_rtx_STRICT_LOW_PART (VOIDmode, byte);
++  rtx high = gen_rtx_SUBREG (QImode, gen_rtx_LSHIFTRT (HImode, src,
++						       GEN_INT (8)), 1);
++  validate_change (insn, &PATTERN (insn), gen_rtx_SET (low_byte, high), true);
++  validate_change (next, &PATTERN (next),
++		   gen_rtx_SET (copy_rtx (low_byte),
++				gen_rtx_LSHIFTRT (QImode, byte,
++						  GEN_INT (n - 8))), true);
++  if (!apply_change_group ())
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insns %d and %d shift the high byte\n",
++	     INSN_UID (insn), INSN_UID (next));
++  remove_reg_equal_equiv_notes (insn);
++  remove_reg_equal_equiv_notes (next);
++  df_insn_rescan (insn);
++  df_insn_rescan (next);
++  return true;
++}
++
+ /* A comparison.  Against zero it depends on the instruction before it which
+    mode is best: when that is the same one there is no tst.  */
+ 
+@@ -8085,10 +8178,38 @@
+       || GET_CODE (PATTERN (insn)) != SET)
+     return false;
+   rtx x = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  if (change_shift (insn))
++    return true;
+   if (!REG_P (x) || !DATA_REG_P (x))
+     return false;
+-  if (src == const0_rtx && (GET_MODE (x) == SImode || GET_MODE (x) == HImode))
+-    return change_clear (insn, x);
++  if (src == const0_rtx && (GET_MODE (x) == SImode || GET_MODE (x) == HImode)
++      && change_clear (insn, x))
++    return true;
++
++  /* The rest is zero, and stays zero.  */
++  if ((GET_MODE (x) == HImode || GET_MODE (x) == QImode)
++      && (MEM_P (src) || REG_P (src) || BINARY_P (src)
++	  || src == const0_rtx)
++      && (m_now.bits[REGNO (x)] & ~GET_MODE_MASK (GET_MODE (x))) == 0)
++    {
++      rtx part = gen_rtx_STRICT_LOW_PART (VOIDmode, x);
++      if (GET_MODE (x) == HImode && GET_CODE (src) == AND
++	  && rtx_equal_p (XEXP (src, 0), x) && CONST_INT_P (XEXP (src, 1))
++	  && (m_now.bits[REGNO (x)] & 0xffff & ~UINTVAL (XEXP (src, 1))) == 0)
++	{
++	  if (dump_file)
++	    fprintf (dump_file, "insn %d does nothing\n", INSN_UID (insn));
++	  delete_insn (insn);
++	  return true;
++	}
++      if (validate_change (insn, &SET_DEST (PATTERN (insn)), part, false))
++	{
++	  df_insn_rescan (insn);
++	  return true;
++	}
++    }
++  if (src == const0_rtx)
++    return false;
+ 
+   /* A new high byte, when the old one is known: 8 cycles instead of 16.  */
+   if (GET_MODE (x) == HImode && GET_CODE (src) == IOR
+@@ -8343,10 +8464,12 @@
+   };
+ 
+   state m_now;		/* What is needed after the current instruction.  */
++  rtx_insn *m_insn;	/* The current instruction.  */
+ 
+   static unsigned HOST_WIDE_INT ones (unsigned HOST_WIDE_INT x)
+     { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
+   void need_all (const_rtx);
++  unsigned HOST_WIDE_INT mask (rtx);
+   void need (rtx, unsigned HOST_WIDE_INT, machine_mode);
+   void need_call (rtx_insn *);
+   void update (rtx_insn *);
+@@ -8372,6 +8495,39 @@
+       }
+ }
+ 
++/* The bits that an AND with X leaves.  A constant can be in a register, loaded
++   in the same block.  */
++
++unsigned HOST_WIDE_INT
++m68k_demand::mask (rtx x)
++{
++  if (CONST_INT_P (x))
++    return UINTVAL (x);
++  if (!REG_P (x) || REGNO (x) >= 16)
++    return HOST_WIDE_INT_M1U;
++  rtx reg = gen_rtx_REG (SImode, REGNO (x));
++  rtx_insn *insn = m_insn;
++  for (int i = 0; i < 20; i++)
++    {
++      insn = prev_nonnote_nondebug_insn (insn);
++      if (!insn || !NONJUMP_INSN_P (insn)
++	  || BLOCK_FOR_INSN (insn) != BLOCK_FOR_INSN (m_insn))
++	break;
++      if (reg_set_p (reg, insn))
++	{
++	  rtx set = PATTERN (insn);
++	  if (GET_CODE (set) == SET && REG_P (SET_DEST (set))
++	      && REGNO (SET_DEST (set)) == REGNO (x)
++	      && GET_MODE_SIZE (GET_MODE (SET_DEST (set)))
++		 >= GET_MODE_SIZE (GET_MODE (x))
++	      && CONST_INT_P (SET_SRC (set)))
++	    return UINTVAL (SET_SRC (set));
++	  break;
++	}
++    }
++  return HOST_WIDE_INT_M1U;
++}
++
+ /* The bits BITS of X are needed, a value in MODE.  */
+ 
+ void
+@@ -8408,8 +8564,7 @@
+       return;
+ 
+     case AND:
+-      need (XEXP (x, 0), (CONST_INT_P (XEXP (x, 1))
+-			  ? bits & UINTVAL (XEXP (x, 1)) : bits), mode);
++      need (XEXP (x, 0), bits & mask (XEXP (x, 1)), mode);
+       need (XEXP (x, 1), bits, mode);
+       return;
+ 
+@@ -8514,6 +8669,7 @@
+ void
+ m68k_demand::update (rtx_insn *insn)
+ {
++  m_insn = insn;
+   if (CALL_P (insn))
+     {
+       need_call (insn);
+@@ -9403,6 +9559,10 @@
+   bool do_known ();
+   bool do_extend (basic_block);
+   bool do_mask (basic_block);
++  bool do_clears (class loop *, hash_set<rtx_insn *> &);
++  bool do_copy_back (basic_block);
++  bool do_copies (basic_block);
++  bool do_address_test (basic_block);
+   bool do_loop (class loop *);
+ };
+ 
+@@ -10043,6 +10203,381 @@
+   return changed;
+ }
+ 
++/* Zero extension in a loop is
++
++     moveq #0,X ; move.w M,X
++
++   When nothing in LOOP changes more than the low part of X, clear X once in
++   front of the loop.  m68k_narrow sees then that the ones in the loop clear
++   zeros.  DONE has the ones that an outer loop took care of.  */
++
++bool
++pass_m68k_free_regs::do_clears (class loop *loop, hash_set<rtx_insn *> &done)
++{
++  struct reg_info
++  {
++    bool bad;
++    machine_mode mode;			/* Of the widest change.  */
++    auto_vec<rtx_insn *> clears, sets;
++  };
++  reg_info info[8];
++  edge entry = NULL, e;
++  edge_iterator ei;
++
++  FOR_EACH_EDGE (e, ei, loop->header->preds)
++    if (!flow_bb_inside_loop_p (loop, e->src))
++      {
++	if (entry)
++	  return false;
++	entry = e;
++      }
++  if (!entry || !(entry->flags & EDGE_FALLTHRU)
++      || (entry->flags & EDGE_COMPLEX)
++      || entry->src == ENTRY_BLOCK_PTR_FOR_FN (cfun))
++    return false;
++
++  for (unsigned r = 0; r < 8; r++)
++    {
++      info[r].mode = VOIDmode;
++      info[r].bad = (!m68k_usable_reg_p (r)
++		     || REGNO_REG_SET_P (df_get_live_in (loop->header), r));
++    }
++
++  basic_block *body = get_loop_body (loop);
++  for (unsigned i = 0; i < loop->num_nodes; i++)
++    {
++      rtx_insn *insn;
++      FOR_BB_INSNS (body[i], insn)
++	{
++	  if (!NONDEBUG_INSN_P (insn))
++	    continue;
++	  if (CALL_P (insn))
++	    for (unsigned r = 0; r < 8; r++)
++	      if (call_used_regs[r])
++		info[r].bad = true;
++	  df_ref ref;
++	  FOR_EACH_INSN_DEF (ref, insn)
++	    {
++	      const unsigned r = DF_REF_REGNO (ref);
++	      if (r >= 8 || info[r].bad)
++		continue;
++	      rtx set = PATTERN (insn);
++	      info[r].bad = true;
++	      if (!NONJUMP_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
++		  || GET_CODE (set) != SET)
++		continue;
++	      rtx x = SET_DEST (set);
++	      const bool strict = GET_CODE (x) == STRICT_LOW_PART;
++	      if (strict)
++		x = XEXP (x, 0);
++	      if (!REG_P (x) || REGNO (x) != r)
++		continue;
++	      const machine_mode mode = GET_MODE (x);
++	      /* A part is loaded right after it.  */
++	      rtx_insn *next = next_nonnote_nondebug_insn (insn);
++	      const bool part
++		= (next && BLOCK_FOR_INSN (next) == body[i]
++		   && NONJUMP_INSN_P (next)
++		   && GET_CODE (PATTERN (next)) == SET
++		   && GET_CODE (SET_DEST (PATTERN (next))) == STRICT_LOW_PART
++		   && REG_P (XEXP (SET_DEST (PATTERN (next)), 0))
++		   && REGNO (XEXP (SET_DEST (PATTERN (next)), 0)) == r
++		   && !reg_overlap_mentioned_p (x, SET_SRC (PATTERN (next))));
++	      if (!strict && SET_SRC (set) == const0_rtx
++		  && (mode == SImode || mode == HImode)
++		  && (part || mode == SImode))
++		{
++		  if (!part || done.contains (insn))
++		    continue;
++		  info[r].clears.safe_push (insn);
++		}
++	      else if (mode == HImode || mode == QImode)
++		{
++		  if (GET_MODE_SIZE (mode) > GET_MODE_SIZE (info[r].mode))
++		    info[r].mode = mode;
++		  if (!strict)
++		    info[r].sets.safe_push (insn);
++		}
++	      else if (mode == SImode
++		       && (GET_CODE (SET_SRC (set)) == AND
++			   || GET_CODE (SET_SRC (set)) == LSHIFTRT
++			   || GET_CODE (SET_SRC (set)) == ASHIFTRT)
++		       && rtx_equal_p (XEXP (SET_SRC (set), 0), x)
++		       && (GET_CODE (SET_SRC (set)) != AND
++			   || CONST_INT_P (XEXP (SET_SRC (set), 1))))
++		/* What is zero stays zero.  */
++		;
++	      else
++		continue;
++	      info[r].bad = false;
++	    }
++	}
++    }
++
++  bool changed = false;
++  for (unsigned r = 0; r < 8; r++)
++    {
++      if (info[r].bad || info[r].clears.is_empty ())
++	continue;
++
++      /* Every clear has to be for the widest part, and one of them has to be
++	 done every time.  */
++      bool ok = true, always = false;
++      for (rtx_insn *insn : info[r].clears)
++	{
++	  rtx dest = SET_DEST (PATTERN (next_nonnote_nondebug_insn (insn)));
++	  if (GET_MODE (XEXP (dest, 0)) != info[r].mode)
++	    ok = false;
++	  if (loop->latch
++	      ? dominated_by_p (CDI_DOMINATORS, loop->latch,
++				BLOCK_FOR_INSN (insn))
++	      : BLOCK_FOR_INSN (insn) == loop->header)
++	    always = true;
++	}
++      if (!ok || !always)
++	continue;
++      for (rtx_insn *insn : info[r].sets)
++	{
++	  rtx dest = SET_DEST (PATTERN (insn));
++	  validate_change (insn, &SET_DEST (PATTERN (insn)),
++			   gen_rtx_STRICT_LOW_PART (VOIDmode, dest), true);
++	}
++      if (!apply_change_group ())
++	continue;
++
++      if (dump_file)
++	fprintf (dump_file, "%s cleared before loop %d\n", reg_names[r],
++		 loop->num);
++      for (rtx_insn *insn : info[r].sets)
++	df_insn_rescan (insn);
++      for (rtx_insn *insn : info[r].clears)
++	done.add (insn);
++      insert_insn_on_edge (gen_rtx_SET (gen_rtx_REG (SImode, r), const0_rtx),
++			   entry);
++      changed = true;
++    }
++  free (body);
++  return changed;
++}
++
++/* move.w M,Y ; move.w Y,X ; move.l X,Y is move.w M,X ; move.l X,Y.  */
++
++bool
++pass_m68k_free_regs::do_copy_back (basic_block bb)
++{
++  rtx_insn *insn, *next;
++  bool changed = false;
++
++  FOR_BB_INSNS_SAFE (bb, insn, next)
++    {
++      rtx_insn *i[3] = { insn };
++      rtx dest[3];
++      bool ok = true;
++      for (int k = 0; k < 3 && ok; k++)
++	{
++	  if (k > 0)
++	    i[k] = next_nonnote_nondebug_insn (i[k - 1]);
++	  ok = (i[k] && NONJUMP_INSN_P (i[k]) && BLOCK_FOR_INSN (i[k]) == bb
++		&& !RTX_FRAME_RELATED_P (i[k])
++		&& GET_CODE (PATTERN (i[k])) == SET);
++	  if (ok)
++	    dest[k] = SET_DEST (PATTERN (i[k]));
++	}
++      if (!ok || GET_CODE (dest[1]) != STRICT_LOW_PART
++	  || !REG_P (dest[2]) || GET_MODE (dest[2]) != SImode)
++	continue;
++      rtx x = XEXP (dest[1], 0);
++      rtx y = (GET_CODE (dest[0]) == STRICT_LOW_PART ? XEXP (dest[0], 0)
++	       : dest[0]);
++      rtx from = SET_SRC (PATTERN (insn));
++      if (!REG_P (x) || !REG_P (y) || REGNO (x) == REGNO (y)
++	  || !MEM_P (from) || MEM_VOLATILE_P (from)
++	  || GET_MODE (x) != GET_MODE (y)
++	  || !rtx_equal_p (SET_SRC (PATTERN (i[1])), y)
++	  || REGNO (dest[2]) != REGNO (y)
++	  || !REG_P (SET_SRC (PATTERN (i[2])))
++	  || REGNO (SET_SRC (PATTERN (i[2]))) != REGNO (x))
++	continue;
++      if (!validate_change (i[1], &SET_SRC (PATTERN (i[1])), from, false))
++	continue;
++      if (dump_file)
++	fprintf (dump_file, "insn %d loads directly\n", INSN_UID (i[1]));
++      remove_reg_equal_equiv_notes (i[1]);
++      df_insn_rescan (i[1]);
++      next = i[1];
++      delete_insn (insn);
++      changed = true;
++    }
++  if (changed)
++    df_set_bb_dirty (bb);
++  return changed;
++}
++
++/* move.l Y,X is not needed when everything that uses X can use Y: in the same
++   block, and before Y changes.  */
++
++bool
++pass_m68k_free_regs::do_copies (basic_block bb)
++{
++  rtx_insn *insn, *next;
++  bool changed = false;
++
++  FOR_BB_INSNS_SAFE (bb, insn, next)
++    {
++      if (!NONJUMP_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
++	  || GET_CODE (PATTERN (insn)) != SET)
++	continue;
++      rtx x = SET_DEST (PATTERN (insn)), y = SET_SRC (PATTERN (insn));
++      if (!REG_P (x) || !REG_P (y) || GET_MODE (x) != SImode
++	  || REGNO (x) >= SP_REG || REGNO (y) >= SP_REG
++	  || REGNO (x) == REGNO (y)
++	  || DATA_REG_P (x) != DATA_REG_P (y)
++	  || !m68k_usable_reg_p (REGNO (x)) || !m68k_usable_reg_p (REGNO (y)))
++	continue;
++
++      /* Find all uses.  */
++      auto_vec<rtx_insn *> uses;
++      bool ok = true, dead = false;
++      for (rtx_insn *i = NEXT_INSN (insn);
++	   ok && !dead && i != NEXT_INSN (BB_END (bb)); i = NEXT_INSN (i))
++	{
++	  if (!NONDEBUG_INSN_P (i))
++	    continue;
++	  const bool sets_x = reg_set_p (x, i);
++	  if (CALL_P (i) || RTX_FRAME_RELATED_P (i)
++	      || asm_noperands (PATTERN (i)) >= 0
++	      || GET_CODE (PATTERN (i)) == ASM_INPUT)
++	    {
++	      ok = false;
++	      break;
++	    }
++	  if (sets_x)
++	    {
++	      /* Only a completely new value.  */
++	      rtx set = PATTERN (i);
++	      if (GET_CODE (set) != SET || !REG_P (SET_DEST (set))
++		  || REGNO (SET_DEST (set)) != REGNO (x)
++		  || GET_MODE (SET_DEST (set)) != SImode
++		  || reg_overlap_mentioned_p (x, SET_SRC (set)))
++		ok = false;
++	      dead = true;
++	    }
++	  else
++	    {
++	      if (m68k_mentions_p (x, PATTERN (i)))
++		{
++		  /* Not as a part of a pair.  */
++		  subrtx_iterator::array_type array;
++		  FOR_EACH_SUBRTX (iter, array, PATTERN (i), NONCONST)
++		    if (REG_P (*iter) && REG_NREGS (*iter) > 1
++			&& reg_overlap_mentioned_p (x, *iter))
++		      ok = false;
++		  uses.safe_push (i);
++		}
++	      dead = find_regno_note (i, REG_DEAD, REGNO (x)) != NULL_RTX;
++	      if (reg_set_p (y, i)
++		  && (!dead || find_reg_note (i, REG_INC, NULL_RTX)))
++		ok = false;
++	    }
++	}
++      if (!ok || (!dead && REGNO_REG_SET_P (df_get_live_out (bb), REGNO (x))))
++	continue;
++
++      for (rtx_insn *i : uses)
++	{
++	  subrtx_ptr_iterator::array_type array;
++	  FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (i), NONCONST)
++	    if (REG_P (**iter) && REGNO (**iter) == REGNO (x))
++	      {
++		validate_change (i, *iter,
++				 gen_rtx_REG (GET_MODE (**iter), REGNO (y)),
++				 true);
++		iter.skip_subrtxes ();
++	      }
++	}
++      if (!apply_change_group ())
++	continue;
++      if (dump_file)
++	fprintf (dump_file, "copy in insn %d not needed\n", INSN_UID (insn));
++      for (rtx_insn *i = NEXT_INSN (insn); i != NEXT_INSN (BB_END (bb));
++	   i = NEXT_INSN (i))
++	{
++	  /* Y lives longer.  */
++	  if (NONDEBUG_INSN_P (i))
++	    {
++	      if (reg_set_p (y, i))
++		break;
++	      if (rtx note = find_regno_note (i, REG_DEAD, REGNO (y)))
++		remove_note (i, note);
++	    }
++	  else if (DEBUG_BIND_INSN_P (i)
++		   && m68k_mentions_p (x, INSN_VAR_LOCATION_LOC (i)))
++	    {
++	      INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	      df_insn_rescan (i);
++	    }
++	}
++      for (rtx_insn *i : uses)
++	{
++	  if (rtx note = find_regno_note (i, REG_DEAD, REGNO (x)))
++	    remove_note (i, note);
++	  remove_reg_equal_equiv_notes (i);
++	  df_insn_rescan (i);
++	}
++      next = NEXT_INSN (insn);
++      delete_insn (insn);
++      changed = true;
++    }
++  if (changed)
++    df_set_bb_dirty (bb);
++  return changed;
++}
++
++/* A test of an address register is cmp.w #0,An, 10 cycles.  move.l An,Dn takes
++   4 and sets the flags too, when there is a free data register.  */
++
++bool
++pass_m68k_free_regs::do_address_test (basic_block bb)
++{
++  rtx_insn *insn = BB_END (bb);
++  if (!JUMP_P (insn) || !any_condjump_p (insn)
++      || GET_CODE (PATTERN (insn)) != SET)
++    return false;
++  rtx cond = XEXP (SET_SRC (pc_set (insn)), 0);
++  if ((GET_CODE (cond) != EQ && GET_CODE (cond) != NE)
++      || !REG_P (XEXP (cond, 0)) || !ADDRESS_REG_P (XEXP (cond, 0))
++      || GET_MODE (XEXP (cond, 0)) != SImode
++      || XEXP (cond, 1) != const0_rtx)
++    return false;
++
++  /* Is it a copy of a data register, or stored just before?  Then the flags
++     may be there already.  */
++  rtx reg = XEXP (cond, 0);
++  rtx_insn *prev = prev_nonnote_nondebug_insn (insn);
++  if (prev && NONJUMP_INSN_P (prev) && BLOCK_FOR_INSN (prev) == bb)
++    if (rtx set = single_set (prev))
++      if (rtx_equal_p (SET_SRC (set), reg))
++	return false;
++
++  for (unsigned r = 0; r < 8; r++)
++    if (m68k_usable_reg_p (r) && !REGNO_REG_SET_P (df_get_live_out (bb), r))
++      {
++	rtx data = gen_rtx_REG (SImode, r);
++	if (!validate_change (insn, &XEXP (cond, 0), data, false))
++	  return false;
++	emit_insn_before (gen_rtx_SET (data, copy_rtx (reg)), insn);
++	if (rtx note = find_reg_note (insn, REG_DEAD, reg))
++	  remove_note (insn, note);
++	df_insn_rescan (insn);
++	df_set_bb_dirty (bb);
++	if (dump_file)
++	  fprintf (dump_file, "%s tested in %s, insn %d\n",
++		   reg_names[REGNO (reg)], reg_names[r], INSN_UID (insn));
++	return true;
++      }
++  return false;
++}
++
+ /* What is known of a register: the value of its part in MODE.  */
+ 
+ struct m68k_known
+@@ -10662,10 +11197,48 @@
+       changed = true;
+   if (changed)
+     df_analyze ();
+-  if (m68k_narrow ().run ())
++  {
++    hash_set<rtx_insn *> done;
++    changed = false;
++    loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
++    calculate_dominance_info (CDI_DOMINATORS);
++    /* The outer loops first.  */
++    for (auto loop : loops_list (cfun, 0))
++      if (do_clears (loop, done))
++	changed = true;
++    loop_optimizer_finalize ();
++    free_dominance_info (CDI_DOMINATORS);
++    if (changed)
++      {
++	commit_edge_insertions ();
++	FOR_EACH_BB_FN (bb, cfun)
++	  df_set_bb_dirty (bb);
++	df_analyze ();
++      }
++  }
++  /* The first time shows more of what is zero.  */
++  for (int i = 0; i < 2 && m68k_narrow ().run (); i++)
++    df_analyze ();
++  changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    if (do_copy_back (bb))
++      changed = true;
++  if (changed)
+     df_analyze ();
+   if (m68k_demand ().run ())
+     df_analyze ();
++  changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    if (m68k_coalesce ().run (bb))
++      changed = true;
++  if (changed)
++    df_analyze ();
++  changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    if (do_copies (bb))
++      changed = true;
++  if (changed)
++    df_analyze ();
+   if (do_known ())
+     df_analyze ();
+   changed = false;
+@@ -10687,7 +11260,10 @@
+     do_block (bb);
+   /* What was loaded in one block is there in the next one.  */
+   df_analyze ();
+-  do_known ();
++  if (do_known ())
++    df_analyze ();
++  FOR_EACH_BB_FN (bb, cfun)
++    do_address_test (bb);
+   return 0;
+ }
+ 
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -7297,6 +7297,14 @@
+   "TUNE_68000_10 && !push_operand (operands[0], QImode)"
+   "move%.w %1,%-\;move%.b %+,%0")
+ 
++;; The rest of operand 0 stays what it is
++(define_insn "*high_byte_strict"
++  [(set (strict_low_part (match_operand:QI 0 "register_operand" "+d"))
++	(subreg:QI (lshiftrt:HI (match_operand:HI 1 "register_operand" "da")
++				(const_int 8)) 1))]
++  "TUNE_68000_10"
++  "move%.w %1,%-\;move%.b %+,%0")
++
+ ;; The carry of an addition of two bytes, (a + b) >> 8
+ ;; This one is for the combine pass, on the way to the ones below
+ (define_insn_and_split "*add_two_bytes"

@@ -19,6 +19,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 08 | Not more addresses in registers than there are, none for `2(a2)` in a loop, and 32 bit stores at even addresses |
 | 09 | 32 bit division in libgcc: one `divu` instead of two where that is enough |
 | 10 | Fast CRC loops, fewer registers for long sums. Fixes a compiler crash that our inline division could cause |
+| 11 | Clears a register once before a loop, removes masks and copies that do nothing, faster `x >> 9` and tests of pointers |
 
 ## Arguments in registers
 
@@ -48,7 +49,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
-| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `saved.py files.s` | No function changes a register of the caller before it saved it, for functions that can leave early |
