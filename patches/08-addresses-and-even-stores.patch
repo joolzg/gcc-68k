@@ -1,0 +1,97 @@
+Addresses in registers, and stores of 32 bits at even addresses.
+
+PRE keeps the address of every variable that is used twice in a register.  With
+more of them than there are address registers they are spilled, and a reload from
+the stack is slower on a 68000 than loading the address again.  A target can
+limit them with MAX_PRE_ADDRESSES, m68k.h does so in patch 04.
+
+Store merging did not make stores larger than the known alignment.  No access
+needs more than BIGGEST_ALIGNMENT, so 32 bits are fine at an even address.
+
+--- a/gcc/gcse.cc
++++ b/gcc/gcse.cc
+@@ -801,6 +801,28 @@
+ static struct reg_avail_info *reg_avail_info;
+ static basic_block current_bb;
+ 
++/* How many different addresses of variables PRE may keep in registers, at most.
++   With more of them than there are registers for addresses they are spilled,
++   and loading one again can be as cheap as reloading it from the stack.  */
++
++#ifndef MAX_PRE_ADDRESSES
++#define MAX_PRE_ADDRESSES INT_MAX
++#endif
++
++static vec<rtx> pre_addresses = vNULL;
++
++static bool
++too_many_pre_addresses_p (rtx x)
++{
++  for (rtx seen : pre_addresses)
++    if (rtx_equal_p (seen, x))
++      return false;
++  if (pre_addresses.length () >= (unsigned) MAX_PRE_ADDRESSES)
++    return true;
++  pre_addresses.safe_push (x);
++  return false;
++}
++
+ /* See whether X, the source of a set, is something we want to consider for
+    GCSE.  */
+ 
+@@ -815,6 +837,11 @@
+     x = avoid_constant_pool_reference (x);
+ #endif
+ 
++  if (!doing_code_hoisting_p && !doing_hardreg_pre_p
++      && (GET_CODE (x) == CONST || GET_CODE (x) == SYMBOL_REF)
++      && too_many_pre_addresses_p (x))
++    return false;
++
+   /* GCSE'ing constants:
+ 
+      We do not specifically distinguish between constant and non-constant
+@@ -2782,6 +2809,7 @@
+ {
+   bool changed = false;
+ 
++  pre_addresses.release ();
+   gcse_subst_count = 0;
+   gcse_create_count = 0;
+ 
+--- a/gcc/gimple-ssa-store-merging.cc
++++ b/gcc/gimple-ssa-store-merging.cc
+@@ -3791,6 +3791,15 @@
+     }
+ }
+ 
++/* The largest size of an access with alignment ALIGN.  No access needs more
++   than BIGGEST_ALIGNMENT, a 68000 has 32-bit words that are aligned to 16.  */
++
++static unsigned HOST_WIDE_INT
++usable_size (unsigned HOST_WIDE_INT align)
++{
++  return align >= BIGGEST_ALIGNMENT ? MAX (align, BITS_PER_WORD) : align;
++}
++
+ /* Split a merged store described by GROUP by populating the SPLIT_STORES
+    vector (if non-NULL) with split_store structs describing the byte offset
+    (from the base), the bit size and alignment of each store as well as the
+@@ -3939,7 +3948,7 @@
+       if (align_bitpos)
+ 	align = least_bit_hwi (align_bitpos);
+       if (!allow_unaligned_store)
+-	try_size = MIN (try_size, align);
++	try_size = MIN (try_size, usable_size (align));
+       if (!allow_unaligned_load)
+ 	{
+ 	  /* If we can't do or don't want to do unaligned stores
+@@ -3963,7 +3972,7 @@
+ 		    load_align = MIN (load_align, a);
+ 		  }
+ 	      }
+-	  try_size = MIN (try_size, load_align);
++	  try_size = MIN (try_size, usable_size (load_align));
+ 	}
+       store_immediate_info *info
+ 	= find_constituent_stores (group, NULL, &first, try_bitpos, try_size);

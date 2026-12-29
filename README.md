@@ -16,6 +16,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 05 | Bug in GCC: a byte load became a 32 bit load, also at odd addresses |
 | 06 | Bug in GCC: a register in an address was used before it was loaded |
 | 07 | One division for `n / 10` and `n % 10` together |
+| 08 | Not more addresses in registers than there are, and 32 bit stores at even addresses |
 
 ## Arguments in registers
 

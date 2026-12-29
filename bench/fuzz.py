@@ -3,6 +3,7 @@ R = random.Random(int(sys.argv[1])); T = ["u8", "u16", "u32", "s8", "s16", "s32"
 print("typedef unsigned char u8; typedef unsigned short u16; typedef unsigned long u32; typedef signed char s8; typedef short s16; typedef long s32;")
 print("struct __attribute__((packed, may_alias)) U { u32 v; };")
 print("u8 ab[72]; u16 aw[64]; u32 al[64]; struct S { u8 a; s16 b; u8 c; u32 d; s8 e; u8 f; } st[16];")
+N = R.choice([1, 2, 3, 4, 5, 6, 8, 9]); print(f"struct B {{ u8 b[{N}]; }}; static char c1 = 1; static struct B bs[8]; u8 c2 = 2; struct B bt[8]; static struct {{ u8 x; struct B b; }} bu[8];")  # bytes, that may be at an odd address
 G = [(f"g{i}", R.choice(T)) for i in range(8)]
 for n, t in G: print(f"{R.choice(['', 'volatile '])}{t} {n};")
 K = [0, 1, 2, 3, 7, 8, 15, 16, 31, 100, 127, 128, 255, 256, 300, 511, 1000, 4660, 32767, 32768, 65280, 65535, 65536, 100000, 0x12345678, 0xffff0000, 0xff00ff]
@@ -49,6 +50,16 @@ def s(v, d, ind, loops):
     if R.random() < .08:  # a small loop that runs a constant number of times
         a, b = R.choice(["ab", "aw", "al"]), R.choice(["ab", "aw", "al"]); n = R.choice([4, 5, 8, 9, 12, 17, 20, 24, 31, 32, 60, 63]); o = R.randrange(0, 65 - n); t = {"ab": "u8", "aw": "u16", "al": "u32"}
         print(f"{p}{{ {t[a]} *to = {a} + {o}; {t[b]} *from = {b}{R.choice(['', f' + {64 - n}'])}; {R.choice(T)} x = {R.choice(v)}; for (int n = 0; n < {n}; n++) {R.choice(['*to++ = x;', '*to++ = *from++;', '*to++ ^= x;', '*to++ += *from++;', '{ *to++ = *from++ & x; }', '{ x += *from++; }', '{ x = x * 2 ^ *from++; *to++ = x; }', '{ to[n] = 0; }', '{ *to++ = *from++; x++; }'])} {R.choice(v)} += x; }}"); return
+    if R.random() < .06:  # the same count on both ways out of a condition: one constant for two loops, or for a loop and a value
+        n = R.choice([4, 8, 12, 20, 32, 60]); g = [x for x, _ in G]
+        def body(): return " ".join(f"{R.choice(g)} {R.choice(['+=', '-=', '^='])} {R.choice([R.choice(g), str(R.randint(1, 8)) + 'u', str(R.choice(K)) + 'u'])};" for _ in range(R.randint(1, 3)))
+        def loop(): return f"for (int n = 0; n < {n}; n++) {{ {body()} }}"
+        print(f"{p}if ({e(v, 1)}) {{ {loop()} }} else {{ {R.choice([loop(), loop(), f'{R.choice(g)} += {n - 1}u;'])} }}"); return
+    if R.random() < .06:  # structures of bytes
+        a, b = [R.choice(["bs[zi]", "bt[zi]", "bu[zi].b", "(*zq)"]) for _ in "ab"]; n = R.randrange(N)
+        print(f"{p}{{ int zi = {e(v, 1)} & 7; struct B *zq = &{R.choice(['bs', 'bt'])}[{e(v, 1)} & 7]; {R.choice(v)} += c1 + c2; " + R.choice([f"{a} = {b};", f"{a} = {b}; {b} = bt[{n % 8}];",
+            f"struct B zt = {a}; zt.b[{n}] += {R.choice(v)}; {b} = zt;", f"for (int zn = 0; zn < {N}; zn++) {a}.b[zn] = {R.choice(['0', '1', 'zn', b + '.b[zn]'])};", f"{a} = (struct B){{0}};",
+            f"u8 zt[{N}]; for (int zn = 0; zn < {N}; zn++) zt[zn] = {b}.b[zn] ^ zi; {a}.b[{n}] = zt[zi % {N}] + zt[{n}];"]) + f" {R.choice(v)} ^= {b}.b[{n}]; }}"); return
     if R.random() < .06:  # an index that is also the value, or is needed again afterwards
         a = R.choice(["((struct U *)(ab + i))->v", "((struct U *)(ab + i))->v", "ab[i]", "aw[i]", "al[i]", "st[i & 15].c"]); b = R.choice(["ab[i]", "aw[i]", "al[i]", "((struct U *)(ab + i))->v", "i"])
         print(f"{p}{{ {R.choice(['u32', 'u16', 's32', 'u8'])} i = {e(v, 1)} & 63; {R.choice([f'{a} = i;', f'{a} = {b};', f'i = {b} & 63; {a} = i;', f'{a} = i << 8 | (i & 255);', f'{a} += i;'])} {R.choice(v)} {R.choice(['=', '^='])} {R.choice(['i', b])}; }}"); return
@@ -90,8 +101,8 @@ for f in range(fs):
     v = [n for n, _ in L] + ["p", "q", "r"] + [n for n, _ in G]
     for _ in range(R.randint(5, 14)): s(v, 3, 1, 0)
     print("  return " + " + ".join(f"(u32){n} * {2*i+3}u" for i, n in enumerate(v)) + ";\n}")
-print("static u32 sum(void) { u32 h = 0; for (int i = 0; i < 64; i++) h = (h << 5 | h >> 27) ^ ab[i] ^ aw[i] ^ al[i]; for (int i = 0; i < 16; i++) h = (h << 5 | h >> 27) + st[i].a + st[i].b + st[i].c + st[i].d + st[i].e + st[i].f; return h; }")
+print("static u32 sum(void) { u32 h = 0; for (int i = 0; i < 64; i++) h = (h << 5 | h >> 27) ^ ab[i] ^ aw[i] ^ al[i]; for (int i = 0; i < 16; i++) h = (h << 5 | h >> 27) + st[i].a + st[i].b + st[i].c + st[i].d + st[i].e + st[i].f; for (int i = 0; i < 8; i++) for (int k = 0; k < sizeof bs[0].b; k++) h = (h << 5 | h >> 27) + bs[i].b[k] + bt[i].b[k] * 3 + bu[i].b.b[k] * 5 + bu[i].x; return h; }")
 for f in range(fs):
-    print(f"u32 b_f{f}(void) {{ for (int i = 0; i < 64; i++) {{ ab[i] = i * 37 + 11; aw[i] = i * 1237; al[i] = i * 0x1234567; }} for (int i = 0; i < 16; i++) {{ st[i].a = i * 7; st[i].b = i * -911; st[i].c = 200 - i; st[i].d = i * 99991; st[i].e = -i; st[i].f = i; }}")
+    print(f"u32 b_f{f}(void) {{ for (int i = 0; i < 64; i++) {{ ab[i] = i * 37 + 11; aw[i] = i * 1237; al[i] = i * 0x1234567; }} for (int i = 0; i < 16; i++) {{ st[i].a = i * 7; st[i].b = i * -911; st[i].c = 200 - i; st[i].d = i * 99991; st[i].e = -i; st[i].f = i; }} for (int i = 0; i < 8; i++) for (int k = 0; k < sizeof bs[0].b; k++) {{ bs[i].b[k] = i * 41 + k; bt[i].b[k] = i * 59 - k; bu[i].b.b[k] = i * 97 ^ k; bu[i].x = i; }}")
     for i, (n, t) in enumerate(G): print(f"  {n} = {i * 7919 + 77}u;")
     print(f"  u32 h = 0; for (int k = 0; k < 6; k++) h = h * 31 + f{f}(k * 0x1020304 + 9, k * 51, k * 13001); return h ^ sum(); }}")
