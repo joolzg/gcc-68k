@@ -7,6 +7,7 @@ limit them with MAX_PRE_ADDRESSES, m68k.h does so in patch 04.
 
 Store merging did not make stores larger than the known alignment.  No access
 needs more than BIGGEST_ALIGNMENT, so 32 bits are fine at an even address.
+An address like 2(a2) is free, so do not calculate a2+2 before a loop.
 
 --- a/gcc/gcse.cc
 +++ b/gcc/gcse.cc
@@ -95,3 +96,23 @@ needs more than BIGGEST_ALIGNMENT, so 32 bits are fine at an even address.
  	}
        store_immediate_info *info
  	= find_constituent_stores (group, NULL, &first, try_bitpos, try_size);
+--- a/gcc/loop-invariant.cc
++++ b/gcc/loop-invariant.cc
+@@ -728,8 +728,15 @@
+ 	 invariants).
+ 	 See http://gcc.gnu.org/ml/gcc-patches/2009-10/msg01210.html .  */
+       if (SCALAR_INT_MODE_P (GET_MODE (SET_DEST (set))))
+-	inv->cheap_address = address_cost (SET_SRC (set), word_mode,
+-					   ADDR_SPACE_GENERIC, speed) < 3;
++	/* A register plus an offset that the address can have itself is free
++	   too, for targets that did not say what an address costs.  */
++	inv->cheap_address = (address_cost (SET_SRC (set), word_mode,
++					    ADDR_SPACE_GENERIC, speed) < 3
++			      || (GET_CODE (SET_SRC (set)) == PLUS
++				  && REG_P (XEXP (SET_SRC (set), 0))
++				  && CONST_INT_P (XEXP (SET_SRC (set), 1))
++				  && memory_address_p (word_mode,
++						       SET_SRC (set))));
+       else
+ 	inv->cheap_address = false;
+     }

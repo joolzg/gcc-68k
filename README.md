@@ -16,7 +16,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 05 | Bug in GCC: a byte load became a 32 bit load, also at odd addresses |
 | 06 | Bug in GCC: a register in an address was used before it was loaded |
 | 07 | One division for `n / 10` and `n % 10` together |
-| 08 | Not more addresses in registers than there are, and 32 bit stores at even addresses |
+| 08 | Not more addresses in registers than there are, none for `2(a2)` in a loop, and 32 bit stores at even addresses |
 
 ## Arguments in registers
 
@@ -49,6 +49,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
+| `saved.py files.s` | No function changes a register of the caller before it saved it, for functions that can leave early |
 
 To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.
 Some tests of GCC fail with it as well, so look at the difference between the two.

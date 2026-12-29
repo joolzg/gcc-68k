@@ -478,7 +478,7 @@ Interrupt handlers only use scratch registers that they saved.
  /* Likewise sibling calls.  */
  
  const char *
-@@ -7258,6 +7520,4326 @@
+@@ -7258,6 +7520,4478 @@
    return default_mode_for_floating_type (ti);
  }
  
@@ -4077,6 +4077,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  rtx *loc;		/* The MEM.  */
 +  int other;		/* The second register, or -1.  */
 +  HOST_WIDE_INT offset;
++  bool after;		/* Behind the addition.  */
 +};
 +
 +/* BB is a loop of one block.  When the loop adds a constant to a register that
@@ -4187,7 +4188,7 @@ Interrupt handlers only use scratch registers that they saved.
 +	  else if (!REG_P (addr) || REGNO (addr) != x)
 +	    continue;
 +	  found++;
-+	  refs.safe_push ({ insn, loc, other, offset });
++	  refs.safe_push ({ insn, loc, other, offset, add != NULL });
 +	}
 +      if (uses != found)
 +	other_use = true;
@@ -4210,10 +4211,27 @@ Interrupt handlers only use scratch registers that they saved.
 +	    return false;
 +      }
 +
-+  /* How often the addition is free.  */
++  /* How often the addition is free.  With a second register it can be more
++     than one instruction, when all of them use the same place: the last one
++     has the addition.  */
 +  auto fits = [&] (int other, HOST_WIDE_INT offset, bool any)
 +    {
 +      rtx_insn *one = NULL;
++      if (other >= 0)
++	{
++	  HOST_WIDE_INT place = 0;
++	  for (m68k_split_ref &ref : refs)
++	    if (ref.other == other)
++	      {
++		HOST_WIDE_INT here = ref.offset + (ref.after ? step : 0);
++		if (step != GET_MODE_SIZE (GET_MODE (*ref.loc))
++		    || (one && here != place))
++		  return false;
++		one = ref.insn;
++		place = here;
++	      }
++	  return one != NULL;
++	}
 +      for (m68k_split_ref &ref : refs)
 +	if (ref.other == other && (any || ref.offset == offset))
 +	  {
@@ -4335,7 +4353,7 @@ Interrupt handlers only use scratch registers that they saved.
 +      for (m68k_split_ref &ref : refs)
 +	if (ref.other == others[i] && (ref.other >= 0 || ref.offset == second))
 +	  {
-+	    if (place && ref.offset != start)
++	    if (place && ref.other < 0 && ref.offset != start)
 +	      same = false;
 +	    start = ref.offset;
 +	    place = ref.insn;
@@ -4453,6 +4471,103 @@ Interrupt handlers only use scratch registers that they saved.
 +	  bytes += 2;
 +      }
 +  return bytes;
++}
++
++/* An address register that a loop moves with an instruction of its own.  */
++struct m68k_moved_pointer
++{
++  rtx reg;
++  rtx_insn *add;
++  HOST_WIDE_INT step;
++};
++
++/* Change the addresses with POINTER in X by OFFSET.  Return how many there
++   are, or -1 when POINTER is also used in another way.  With COUNT, change
++   nothing.  */
++
++static int
++m68k_move_addresses (rtx *x, rtx pointer, HOST_WIDE_INT offset, bool count)
++{
++  int uses = 0, found = 0;
++  auto_vec<rtx *, 4> locs;
++  subrtx_ptr_iterator::array_type array;
++  FOR_EACH_SUBRTX_PTR (iter, array, x, NONCONST)
++    {
++      rtx y = **iter;
++      if (REG_P (y) && REGNO (y) == REGNO (pointer))
++	uses++;
++      if (!MEM_P (y))
++	continue;
++      rtx addr = XEXP (y, 0);
++      if (GET_CODE (addr) == PLUS && CONST_INT_P (XEXP (addr, 1)))
++	addr = XEXP (addr, 0);
++      if (REG_P (addr) && REGNO (addr) == REGNO (pointer))
++	{
++	  found++;
++	  locs.safe_push (*iter);
++	}
++    }
++  if (uses != found)
++    return -1;
++  if (!count)
++    for (rtx *loc : locs)
++      *loc = replace_equiv_address_nv (*loc,
++				       plus_constant (Pmode, XEXP (*loc, 0),
++						      offset));
++  return found;
++}
++
++/* Find the pointers that only one instruction of INSNS uses and that another
++   one moves.  move.b (a1)+,(a0) with lea -32(a0),a0 takes 20 cycles, in copies
++   move.b (a1)+,-32(a0) takes 16.  TIMES is the number of copies.  */
++
++static void
++m68k_find_moved_pointers (const vec<rtx_insn *> &insns, int times,
++			  vec<m68k_moved_pointer> *pointers)
++{
++  for (rtx_insn *add : insns)
++    {
++      rtx set = single_set (add);
++      if (!set || GET_CODE (PATTERN (add)) != SET || !REG_P (SET_DEST (set))
++	  || !ADDRESS_REG_P (SET_DEST (set)) || SET_DEST (set) == stack_pointer_rtx
++	  || GET_MODE (SET_DEST (set)) != Pmode
++	  || GET_CODE (SET_SRC (set)) != PLUS
++	  || !rtx_equal_p (XEXP (SET_SRC (set), 0), SET_DEST (set))
++	  || !CONST_INT_P (XEXP (SET_SRC (set), 1)))
++	continue;
++      rtx reg = SET_DEST (set);
++      HOST_WIDE_INT step = INTVAL (XEXP (SET_SRC (set), 1));
++      rtx_insn *user = NULL;
++      bool good = abs_hwi (step) * times < 0x7000;
++      for (rtx_insn *i : insns)
++	if (i != add && good)
++	  {
++	    if (find_regno_note (i, REG_INC, REGNO (reg)) || reg_set_p (reg, i))
++	      {
++		good = false;
++		break;
++	      }
++	    int n = m68k_move_addresses (&PATTERN (i), reg, 0, true);
++	    if (n < 0 || (n > 0 && user))
++	      good = false;
++	    else if (n > 0)
++	      user = i;
++	  }
++      if (!good || !user)
++	continue;
++      /* See if the instruction can have the first and the last offset.  */
++      for (HOST_WIDE_INT offset : { step, step * times })
++	{
++	  rtx pattern = copy_insn (PATTERN (user));
++	  m68k_move_addresses (&pattern, reg, offset, false);
++	  if (!validate_change (user, &PATTERN (user), pattern, true)
++	      || !verify_changes (0))
++	    good = false;
++	  cancel_changes (0);
++	}
++      if (good)
++	pointers->safe_push ({ reg, add, step });
++    }
 +}
 +
 +/* Copy the code of BB, a small loop that runs a constant number of times, in
@@ -4579,11 +4694,26 @@ Interrupt handlers only use scratch registers that they saved.
 +	return false;
 +      remove_reg_equal_equiv_notes (init);
 +    }
-+  auto copy = [&] (rtx_insn *place, bool after)
++  auto_vec<m68k_moved_pointer> pointers;
++  auto copy = [&] (rtx_insn *place, bool after, int number)
 +    {
++      auto_vec<rtx, 4> moved;
 +      for (rtx_insn *i : insns)
 +	{
++	  bool skip = false;
++	  for (m68k_moved_pointer &p : pointers)
++	    if (i == p.add)
++	      {
++		moved.safe_push (p.reg);
++		skip = true;
++	      }
++	  if (skip)
++	    continue;
 +	  rtx pattern = copy_insn (PATTERN (i));
++	  for (m68k_moved_pointer &p : pointers)
++	    m68k_move_addresses (&pattern, p.reg,
++				 p.step * (number + moved.contains (p.reg)),
++				 false);
 +	  rtx_insn *n = (after ? emit_insn_after_setloc (pattern, place,
 +							 INSN_LOCATION (i))
 +			 : emit_insn_before_setloc (pattern, place,
@@ -4597,14 +4727,36 @@ Interrupt handlers only use scratch registers that they saved.
 +	}
 +      return place;
 +    };
-+  for (int i = 1; i < times; i++)
-+    copy (jump, false);
 +  rtx_insn *end = BB_END (before);
 +  for (int i = count % times; i > 0; i--)
 +    if (JUMP_P (end))
-+      copy (end, false);
++      copy (end, false, 0);
 +    else
-+      end = copy (end, true);
++      end = copy (end, true, 0);
++  m68k_find_moved_pointers (insns, times, &pointers);
++  for (int i = 1; i < times; i++)
++    copy (jump, false, i);
++  /* The first copy is the code that was there.  */
++  for (m68k_moved_pointer &p : pointers)
++    {
++      bool behind = false;
++      for (rtx_insn *i : insns)
++	if (i == p.add)
++	  behind = true;
++	else if (behind)
++	  {
++	    rtx pattern = copy_insn (PATTERN (i));
++	    if (m68k_move_addresses (&pattern, p.reg, p.step, false) > 0)
++	      {
++		PATTERN (i) = pattern;
++		remove_reg_equal_equiv_notes (i);
++		df_insn_rescan (i);
++	      }
++	  }
++      emit_insn_before (gen_addsi3 (p.reg, p.reg,
++				    GEN_INT (p.step * times)), jump);
++      delete_insn (p.add);
++    }
 +  df_set_bb_dirty (bb);
 +  df_set_bb_dirty (before);
 +  if (shared)
@@ -5050,7 +5202,27 @@ Interrupt handlers only use scratch registers that they saved.
  })
  
  (define_expand "sibcall"
-@@ -6870,3 +6966,687 @@
+@@ -6128,8 +6224,17 @@
+   "m68k_use_return_insn ()"
+   "")
+ 
+-(define_insn "*return"
+-  [(return)]
++;; A way out of the function before it saved anything.  This lets GCC move the
++;; code that saves registers behind the tests at the start.
++(define_expand "simple_return"
++  [(simple_return)]
++  "m68k_get_function_kind (current_function_decl) == m68k_fk_normal_function"
++  "")
++
++(define_code_iterator any_return [return simple_return])
++
++(define_insn "*<code>"
++  [(any_return)]
+   ""
+ {
+   switch (m68k_get_function_kind (current_function_decl))
+@@ -6870,3 +6975,687 @@
     (set (pc) (if_then_else (match_op_dup 1 [(subreg:HI (match_dup 0) 2) (const_int 0)])
  			   (match_dup 2) (match_dup 3)))]
    "")

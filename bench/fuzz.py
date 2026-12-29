@@ -55,6 +55,12 @@ def s(v, d, ind, loops):
         def body(): return " ".join(f"{R.choice(g)} {R.choice(['+=', '-=', '^='])} {R.choice([R.choice(g), str(R.randint(1, 8)) + 'u', str(R.choice(K)) + 'u'])};" for _ in range(R.randint(1, 3)))
         def loop(): return f"for (int n = 0; n < {n}; n++) {{ {body()} }}"
         print(f"{p}if ({e(v, 1)}) {{ {loop()} }} else {{ {R.choice([loop(), loop(), f'{R.choice(g)} += {n - 1}u;'])} }}"); return
+    if R.random() < .06:  # pointers with steps of their own, and two that change places
+        t = {"ab": "u8", "aw": "u16", "al": "u32"}; a, b = R.choice(list(t)), R.choice(list(t)); n = R.choice([4, 6, 8, 12, 16, 20]); m = R.randrange(1, 64 // n + 1); q = R.randrange(1, 64 // n + 1); x = R.choice(v)
+        if R.random() < .4: print(f"{p}{{ {t[a]} *to = {a}, *from = {a} + {R.randrange(1, 32)}; for (int n = 0; n < {R.choice([8, 12, 20, 31])}; n++) {{ {t[a]} x = *to; {R.choice(['*to++ = *from; *from++ = x;', '*to++ = *from + 1; *from++ ^= x;', '*to = from[1]; from[1] = x; to++; from++;'])} }} }}"); return
+        w, y = (f"{a} + {m * (n - 1)}", f"to -= {m};") if R.random() < .5 else (a, f"to += {m};"); f = R.choice(["*from", "*from++", "x", "*from + x"]); f2 = "" if "++" in f else f"from += {q};"
+        body = R.sample([f"*to {R.choice(['=', '^=', '+='])} {f};", y, f2], 3) if R.random() < .5 else [f"*to {R.choice(['=', '^='])} {f};", y, f2]
+        print(f"{p}{{ {t[a]} *to = {w}; {t[b]} *from = {b}; {R.choice(T)} x = {x}; for (int n = 0; n < {n - 1}; n++) {{ {' '.join(body)} }} {x} += to - {a}; }}"); return
     if R.random() < .06:  # structures of bytes
         a, b = [R.choice(["bs[zi]", "bt[zi]", "bu[zi].b", "(*zq)"]) for _ in "ab"]; n = R.randrange(N)
         print(f"{p}{{ int zi = {e(v, 1)} & 7; struct B *zq = &{R.choice(['bs', 'bt'])}[{e(v, 1)} & 7]; {R.choice(v)} += c1 + c2; " + R.choice([f"{a} = {b};", f"{a} = {b}; {b} = bt[{n % 8}];",
