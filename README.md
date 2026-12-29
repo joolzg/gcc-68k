@@ -20,6 +20,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 09 | 32 bit division in libgcc: one `divu` instead of two where that is enough |
 | 10 | Fast CRC loops, fewer registers for long sums. Fixes a compiler crash that our inline division could cause |
 | 11 | Clears a register once before a loop, removes masks and copies that do nothing, faster `x >> 9` and tests of pointers |
+| 12 | Short branches for what is rarely taken, 8 cycles instead of 12 |
 
 ## Arguments in registers
 

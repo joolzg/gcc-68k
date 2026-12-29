@@ -1,0 +1,167 @@
+A branch that is not taken has 12 cycles when its label is more than 128 bytes away, and 8
+otherwise.  Branches that are rarely taken go to a jump nearby, behind other code.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -192,6 +192,7 @@
+ static bool m68k_can_use_doloop_p (const widest_int &, const widest_int &,
+ 				   unsigned int, bool);
+ static bool m68k_predict_doloop_p (class loop *);
++static void m68k_near_branches (void);
+ static int m68k_address_cost (rtx, machine_mode, addr_space_t, bool);
+ static const char *m68k_invalid_within_doloop (const rtx_insn *);
+ static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
+@@ -409,6 +410,9 @@
+ #undef  TARGET_HAVE_SPECULATION_SAFE_VALUE
+ #define TARGET_HAVE_SPECULATION_SAFE_VALUE speculation_safe_value_not_needed
+ 
++#undef TARGET_MACHINE_DEPENDENT_REORG
++#define TARGET_MACHINE_DEPENDENT_REORG m68k_near_branches
++
+ #undef TARGET_ASM_FINAL_POSTSCAN_INSN
+ #define TARGET_ASM_FINAL_POSTSCAN_INSN m68k_asm_final_postscan_insn
+ 
+@@ -12507,6 +12511,143 @@
+   return true;
+ }
+ 
++/* About the number of bytes of INSN, also of a jump.  */
++
++static int
++m68k_insn_bytes (rtx_insn *insn)
++{
++  if (rtx_jump_table_data *table = dyn_cast<rtx_jump_table_data *> (insn))
++    return (GET_NUM_ELEM (table->get_labels ())
++	    * GET_MODE_SIZE (table->get_data_mode ()));
++  if (!NONDEBUG_INSN_P (insn) || GET_CODE (PATTERN (insn)) == USE
++      || GET_CODE (PATTERN (insn)) == CLOBBER)
++    return 0;
++  if (asm_noperands (PATTERN (insn)) >= 0
++      || GET_CODE (PATTERN (insn)) == ASM_INPUT)
++    {
++      rtx body = PATTERN (insn);
++      return 4 * asm_str_count (GET_CODE (body) == ASM_INPUT ? XSTR (body, 0)
++				: decode_asm_operands (body, NULL, NULL, NULL,
++						       NULL, NULL));
++    }
++  if (CALL_P (insn))
++    return 6;
++  if (!JUMP_P (insn))
++    return recog_memoized (insn) < 0 ? 0 : m68k_pattern_bytes (PATTERN (insn));
++  if (!any_condjump_p (insn) || GET_CODE (PATTERN (insn)) != SET)
++    return 4;
++
++  int bytes = 6;
++  rtx cond = XEXP (SET_SRC (pc_set (insn)), 0);
++  if (COMPARISON_P (cond))
++    for (int i = 0; i < 2; i++)
++      {
++	rtx x = XEXP (cond, i);
++	if (MEM_P (x))
++	  bytes += (CONSTANT_P (XEXP (x, 0)) ? 4
++		    : GET_CODE (XEXP (x, 0)) == PLUS ? 2 : 0);
++	else if (CONSTANT_P (x) && x != const0_rtx)
++	  bytes += GET_MODE (XEXP (cond, 0)) == SImode ? 4 : 2;
++      }
++  return bytes;
++}
++
++/* Implement TARGET_MACHINE_DEPENDENT_REORG.  A branch to a far label takes 12
++   cycles when it is not taken, and one to a label at most 128 bytes away 8.  So
++   when it is not taken most of the time, make
++
++	beq.w far	from	beq.s near
++
++   with near: bra.w far behind another jump, where the code does not come.  That
++   takes 10 cycles more when it is taken.  */
++
++static void
++m68k_near_branches (void)
++{
++  if (!TUNE_68000_10 || TARGET_COLDFIRE || optimize < 2
++      || optimize_function_for_size_p (cfun))
++    return;
++
++  /* Where everything is.  */
++  auto_vec<rtx_insn *> insns;
++  auto_vec<int> pos;
++  hash_map<rtx_insn *, int> labels;
++  int here = 0;
++  for (rtx_insn *insn = get_insns (); insn; insn = NEXT_INSN (insn))
++    {
++      if (NOTE_P (insn) && NOTE_KIND (insn) == NOTE_INSN_SWITCH_TEXT_SECTIONS)
++	return;
++      if (LABEL_P (insn))
++	labels.put (insn, insns.length ());
++      if (LABEL_P (insn) || BARRIER_P (insn) || JUMP_P (insn))
++	{
++	  insns.safe_push (insn);
++	  pos.safe_push (here);
++	}
++      here += m68k_insn_bytes (insn);
++    }
++
++  struct near_jump { rtx_insn *label, *far; int pos; };
++  auto_vec<near_jump> made;
++  for (unsigned i = 0; i < insns.length (); i++)
++    {
++      rtx_insn *insn = insns[i];
++      if (!JUMP_P (insn) || !any_condjump_p (insn)
++	  || GET_CODE (PATTERN (insn)) != SET
++	  || !JUMP_LABEL (insn) || !LABEL_P (JUMP_LABEL (insn)))
++	continue;
++      rtx_insn *far = as_a <rtx_insn *> (JUMP_LABEL (insn));
++      int *to = labels.get (far);
++      rtx note = find_reg_note (insn, REG_BR_PROB, NULL_RTX);
++      const int from = pos[i] + 6;
++      if (!to || !note || abs (pos[*to] - from) < 136)
++	continue;
++      profile_probability p
++	= profile_probability::from_reg_br_prob_note (XINT (note, 0));
++      if (!p.initialized_p () || p.to_reg_br_prob_base () > REG_BR_PROB_BASE / 5)
++	continue;
++
++      const int reach = 108;
++      rtx_insn *near = NULL;
++      for (const near_jump &m : made)
++	if (m.far == far && abs (m.pos - from) <= reach)
++	  near = m.label;
++      if (!near)
++	{
++	  /* Find the nearest place.  */
++	  int best = -1;
++	  for (int step = -1; step <= 1; step += 2)
++	    for (int j = i + step; j >= 0 && j < (int) insns.length ()
++		 && abs (pos[j] - from) <= reach; j += step)
++	      if (BARRIER_P (insns[j]))
++		{
++		  /* A table has to stay behind its jump.  */
++		  rtx_insn *next = next_nonnote_nondebug_insn (insns[j]);
++		  if (next && LABEL_P (next))
++		    next = next_nonnote_nondebug_insn (next);
++		  if (next && JUMP_TABLE_DATA_P (next))
++		    continue;
++		  if (best < 0 || abs (pos[j] - from) < abs (pos[best] - from))
++		    best = j;
++		  break;
++		}
++	  if (best < 0)
++	    continue;
++	  rtx_code_label *label = gen_label_rtx ();
++	  emit_label_after (label, insns[best]);
++	  rtx_insn *jump = emit_jump_insn_after (gen_jump (far), label);
++	  JUMP_LABEL (jump) = far;
++	  LABEL_NUSES (far)++;
++	  INSN_LOCATION (jump) = INSN_LOCATION (insn);
++	  emit_barrier_after (jump);
++	  near = label;
++	  made.safe_push ({ near, far, pos[best] });
++	}
++      if (redirect_jump (as_a <rtx_jump_insn *> (insn), near, 0) && dump_file)
++	fprintf (dump_file, "insn %d jumps to a near jump\n", INSN_UID (insn));
++    }
++}
++
+ /* Implement TARGET_ADDRESS_COST.  An index register is slower than the other
+    addresses on the 68000, 14 cycles for a byte or word instead of 8 for (An)+,
+    so a loop is better with a pointer for every array.  */
