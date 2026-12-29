@@ -1,7 +1,8 @@
 import random, sys
 R = random.Random(int(sys.argv[1])); T = ["u8", "u16", "u32", "s8", "s16", "s32"]
 print("typedef unsigned char u8; typedef unsigned short u16; typedef unsigned long u32; typedef signed char s8; typedef short s16; typedef long s32;")
-print("u8 ab[64]; u16 aw[64]; u32 al[64]; struct S { u8 a; s16 b; u8 c; u32 d; s8 e; u8 f; } st[16];")
+print("struct __attribute__((packed, may_alias)) U { u32 v; };")
+print("u8 ab[72]; u16 aw[64]; u32 al[64]; struct S { u8 a; s16 b; u8 c; u32 d; s8 e; u8 f; } st[16];")
 G = [(f"g{i}", R.choice(T)) for i in range(8)]
 for n, t in G: print(f"{R.choice(['', 'volatile '])}{t} {n};")
 K = [0, 1, 2, 3, 7, 8, 15, 16, 31, 100, 127, 128, 255, 256, 300, 511, 1000, 4660, 32767, 32768, 65280, 65535, 65536, 100000, 0x12345678, 0xffff0000, 0xff00ff]
@@ -27,6 +28,7 @@ def e(v, d):  # what Z80 code in C does: bytes that make words, and address rang
     if d < 1 or R.random() > .2: return plain(v, d)
     a, b = plain(v, d-1), plain(v, d-1); lo = R.choice([1, 32, 255, 256, 4096, 16384, 16416, 32768, 49152, 65000, 65535, 65536]); n = R.choice([1, 2, 63, 256, 4096, 65536 - lo, 65537 - lo, 65535])
     return R.choice([f"((u32)(u16){a} - {lo}u {R.choice(['<', '<=', '>', '>='])} {max(n, 0)}u)", f"((u32)((u8){a} << 8 | (u8){b}) - {lo}u {R.choice(['<', '>='])} {max(n, 0)}u)",
+        f"((struct U *)(ab + ({a} & 63)))->v", f"((u32)(ab + ({a} & 63)) - (u32)ab)", f"*(ab + (u8)(((u16){a} & 255) | {R.choice([0x100, 0x4100])}) % 64)",
         f"((u16){a} >> 8)", f"((u8)((u16){a} >> 8))", f"((u8)({a} >> 8) {R.choice(['==', '!=', '<'])} {R.choice([0, 1, 63, 64, 128, 255])})", f"(u16)(({a} & 255) | ((u8){b} << 8))", f"(u16)(({a} & 0xff00) | (u8){b})",
         f"(u16)(((u16){a} & 255) | {R.choice([0x100, 0x4000, 0x8000, 0xff00])})", f"(u32)((u8){a} << 8 | (u8){b})", f"(u8)((u8){a} << 1 | (u8){b} >> 7)", f"(u8)((u8){a} >> 1 | (u8){b} << 7)", f"((u8){a} >> 7)", f"(u8)((u8){a} << 7)"])
 def tail(v, rt, regs):  # end with a call, through a pointer or not: a jump, the arguments must survive it
@@ -35,7 +37,7 @@ def tail(v, rt, regs):  # end with a call, through a pointer or not: a jump, the
     n, ps = R.choice(h)
     return f"{n}(" + ", ".join((R.choice([w for w in PV if w[1] == t] or [(t[:-2].replace("u8", "ab").replace("u16", "aw") + f" + {R.randrange(32)}", t)])[0] if t.endswith(" *") else R.choice([x for x in v if "(" not in x])) for t in ps) + ")"
 RT = {}; PV = []
-def lv(v): return R.choice([R.choice(v)] * 3 + [f"ab[{e(v,1)} & 63]", f"aw[{e(v,1)} & 63]", f"al[{e(v,1)} & 63]", f"st[{e(v,1)} & 15].{R.choice('abcdef')}"])
+def lv(v): return R.choice([R.choice(v)] * 3 + [f"((struct U *)(ab + ({e(v,1)} & 63)))->v", f"ab[{e(v,1)} & 63]", f"aw[{e(v,1)} & 63]", f"al[{e(v,1)} & 63]", f"st[{e(v,1)} & 15].{R.choice('abcdef')}"])
 def s(v, d, ind, loops):
     p = "  " * ind; c = R.randrange(10)
     if H and R.random() < .25: print(f"{p}{{ {R.choice(T)} t = {call(v, 2)}; {R.choice(v)} {R.choice(['=', '+=', '^='])} t; }}"); return

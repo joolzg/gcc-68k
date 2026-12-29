@@ -450,7 +450,7 @@ Interrupt handlers only use scratch registers that they saved.
  /* Likewise sibling calls.  */
  
  const char *
-@@ -7258,6 +7508,2663 @@
+@@ -7258,6 +7508,3175 @@
    return default_mode_for_floating_type (ti);
  }
  
@@ -604,6 +604,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  HOST_WIDE_INT offset;	/* From the symbol.  */
 +  int gain;		/* Cycles, when it is in a register.  */
 +  machine_mode mode;
++  bool operand;		/* The address itself is used, not what is there.  */
 +};
 +
 +/* All uses of a constant, or of addresses with the same symbol.  */
@@ -648,6 +649,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  struct state
 +  {
 +    unsigned HOST_WIDE_INT bits[REGS];
++    unsigned HOST_WIDE_INT sure[REGS];	/* These are surely set.  */
 +  };
 +
 +  state m_now;
@@ -656,6 +658,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  static unsigned HOST_WIDE_INT ones (unsigned HOST_WIDE_INT x)
 +    { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
 +  unsigned HOST_WIDE_INT value (rtx, machine_mode);
++  unsigned HOST_WIDE_INT sure (rtx, machine_mode);
 +  void update (rtx_insn *);
 +  bool change (rtx_insn *, rtx);
 +  bool change_jump (rtx_insn *);
@@ -723,6 +726,52 @@ Interrupt handlers only use scratch registers that they saved.
 +    }
 +}
 +
++/* The bits of X that are surely set, in MODE.  */
++
++unsigned HOST_WIDE_INT
++m68k_narrow::sure (rtx x, machine_mode mode)
++{
++  const unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++
++  switch (GET_CODE (x))
++    {
++    case CONST_INT:
++      return INTVAL (x) & all;
++
++    case REG:
++      return REGNO (x) < REGS ? m_now.sure[REGNO (x)] & all : 0;
++
++    case ZERO_EXTEND:
++      return sure (XEXP (x, 0), GET_MODE (XEXP (x, 0)));
++
++    case AND:
++      return sure (XEXP (x, 0), mode) & sure (XEXP (x, 1), mode);
++
++    case IOR:
++      return sure (XEXP (x, 0), mode) | sure (XEXP (x, 1), mode);
++
++    case XOR:
++      {
++	rtx a = XEXP (x, 0), b = XEXP (x, 1);
++	return ((sure (a, mode) & ~value (b, mode))
++		| (sure (b, mode) & ~value (a, mode))) & all;
++      }
++
++    case ASHIFT:
++      if (CONST_INT_P (XEXP (x, 1)) && IN_RANGE (INTVAL (XEXP (x, 1)), 0, 31))
++	return (sure (XEXP (x, 0), mode) << INTVAL (XEXP (x, 1))) & all;
++      return 0;
++
++    case LSHIFTRT:
++      if (CONST_INT_P (XEXP (x, 1)) && IN_RANGE (INTVAL (XEXP (x, 1)), 0, 31))
++	return sure (XEXP (x, 0), mode) >> INTVAL (XEXP (x, 1));
++      return 0;
++
++    default:
++      return 0;
++    }
++}
++
 +/* What INSN does to the registers.  Only a STRICT_LOW_PART surely leaves the
 +   other bits alone.  */
 +
@@ -732,7 +781,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  const unsigned HOST_WIDE_INT all = GET_MODE_MASK (SImode);
 +  rtx set = CALL_P (insn) ? NULL_RTX : single_set (insn);
 +  int regno = -1;
-+  unsigned HOST_WIDE_INT result = all;
++  unsigned HOST_WIDE_INT result = all, set_bits = 0;
 +  machine_mode mode = VOIDmode;
 +
 +  if (set)
@@ -749,6 +798,9 @@ Interrupt handlers only use scratch registers that they saved.
 +	  regno = REGNO (dest);
 +	  mode = GET_MODE (dest);
 +	  result = value (SET_SRC (set), mode);
++	  set_bits = sure (SET_SRC (set), mode);
++	  if (strict)
++	    set_bits |= m_now.sure[regno] & ~GET_MODE_MASK (mode);
 +	  if (mode != SImode)
 +	    result |= ((strict ? m_now.bits[regno] : all)
 +		       & ~GET_MODE_MASK (mode));
@@ -760,6 +812,7 @@ Interrupt handlers only use scratch registers that they saved.
 +    if (DF_REF_REGNO (ref) < REGS)
 +      {
 +	m_now.bits[DF_REF_REGNO (ref)] = all;
++	m_now.sure[DF_REF_REGNO (ref)] = 0;
 +	m_set_mode[DF_REF_REGNO (ref)] = VOIDmode;
 +      }
 +  if (CALL_P (insn))
@@ -767,11 +820,13 @@ Interrupt handlers only use scratch registers that they saved.
 +      if (call_used_regs[i])
 +	{
 +	  m_now.bits[i] = all;
++	  m_now.sure[i] = 0;
 +	  m_set_mode[i] = VOIDmode;
 +	}
 +  if (regno >= 0)
 +    {
 +      m_now.bits[regno] = result;
++      m_now.sure[regno] = set_bits;
 +      m_set_mode[regno] = mode;
 +    }
 +}
@@ -951,6 +1006,31 @@ Interrupt handlers only use scratch registers that they saved.
 +    return false;
 +  if (src == const0_rtx && (GET_MODE (x) == SImode || GET_MODE (x) == HImode))
 +    return change_clear (insn, x);
++
++  /* A new high byte, when the old one is known: 8 cycles instead of 16.  */
++  if (GET_MODE (x) == HImode && GET_CODE (src) == IOR
++      && CONST_INT_P (XEXP (src, 1)) && (INTVAL (XEXP (src, 1)) & 0xff) == 0
++      && GET_CODE (XEXP (src, 0)) == AND
++      && rtx_equal_p (XEXP (XEXP (src, 0), 0), x)
++      && XEXP (XEXP (src, 0), 1) == GEN_INT (255))
++    {
++      const unsigned HOST_WIDE_INT high = m_now.bits[REGNO (x)] & 0xff00;
++      if ((m_now.sure[REGNO (x)] & 0xff00) != high)
++	return false;
++      const unsigned HOST_WIDE_INT flip
++	= high ^ (INTVAL (XEXP (src, 1)) & 0xff00);
++      if (flip == 0)
++	{
++	  if (dump_file)
++	    fprintf (dump_file, "insn %d does nothing\n", INSN_UID (insn));
++	  delete_insn (insn);
++	  return true;
++	}
++      return change (insn, gen_rtx_SET (x, gen_rtx_XOR (HImode, x,
++							gen_int_mode (flip,
++								      HImode))));
++    }
++
 +  if (GET_MODE (x) != SImode)
 +    return false;
 +
@@ -1074,13 +1154,22 @@ Interrupt handlers only use scratch registers that they saved.
 +	{
 +	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
 +	  state start = in[bb->index];
++	  if (!bitmap_bit_p (reached, bb->index))
++	    for (auto &bits : start.sure)
++	      bits = GET_MODE_MASK (SImode);
 +	  FOR_EACH_EDGE (e, ei, bb->preds)
 +	    for (unsigned r = 0; r < REGS; r++)
 +	      if (e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
 +		  || (e->flags & EDGE_COMPLEX))
-+		start.bits[r] = GET_MODE_MASK (SImode);
++		{
++		  start.bits[r] = GET_MODE_MASK (SImode);
++		  start.sure[r] = 0;
++		}
 +	      else if (bitmap_bit_p (reached, e->src->index))
-+		start.bits[r] |= out[e->src->index].bits[r];
++		{
++		  start.bits[r] |= out[e->src->index].bits[r];
++		  start.sure[r] &= out[e->src->index].sure[r];
++		}
 +	  if (bitmap_bit_p (reached, bb->index)
 +	      && memcmp (&start, &in[bb->index], sizeof (state)) == 0)
 +	    continue;
@@ -1129,6 +1218,30 @@ Interrupt handlers only use scratch registers that they saved.
 +  unsigned HOST_WIDE_INT bits[2];
 +};
 +static hash_map<int_hash<int, -1, -2>, m68k_arg_bits> *m68k_local_arg_bits;
++
++/* The low bits of the constant X that are surely zero.  */
++
++static unsigned HOST_WIDE_INT
++m68k_zero_bits (const_rtx x)
++{
++  HOST_WIDE_INT value = 0;
++  unsigned HOST_WIDE_INT unit = 0;
++  if (GET_CODE (x) == CONST && GET_CODE (XEXP (x, 0)) == PLUS
++      && CONST_INT_P (XEXP (XEXP (x, 0), 1)))
++    {
++      value = INTVAL (XEXP (XEXP (x, 0), 1));
++      x = XEXP (XEXP (x, 0), 0);
++    }
++  if (CONST_INT_P (x))
++    value = INTVAL (x);
++  else if (GET_CODE (x) == SYMBOL_REF && !CONSTANT_POOL_ADDRESS_P (x)
++	   && SYMBOL_REF_DECL (x) && VAR_P (SYMBOL_REF_DECL (x)))
++    unit = DECL_ALIGN_UNIT (SYMBOL_REF_DECL (x));
++  else
++    return 0;
++  const unsigned HOST_WIDE_INT low = value | unit;
++  return low == 0 ? HOST_WIDE_INT_M1U : least_bit_hwi (low) - 1;
++}
 +
 +/* Do no more than what is needed: when nothing looks at the upper half of a
 +   register, 16 bits are enough for what is done with it.  This looks at the
@@ -1407,6 +1520,8 @@ Interrupt handlers only use scratch registers that they saved.
 +  if (same && (GET_CODE (src) == IOR || GET_CODE (src) == XOR)
 +      && CONST_INT_P (b))
 +    nothing |= (bits & UINTVAL (b)) == 0;
++  if (same && (GET_CODE (src) == PLUS || GET_CODE (src) == MINUS))
++    nothing |= (ones (bits) & ~m68k_zero_bits (b)) == 0;
 +  if (same && (GET_CODE (src) == SIGN_EXTEND || GET_CODE (src) == ZERO_EXTEND))
 +    nothing |= (bits & ~GET_MODE_MASK (GET_MODE (a))) == 0;
 +  /* A copy back to where it came from, all that is left of a zero_extend with
@@ -1994,6 +2109,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  bool replace (m68k_value *, auto_vec<m68k_use *> &, unsigned, rtx_insn **);
 +  void find_best (m68k_value *, auto_vec<HARD_REG_SET> &);
 +  void do_block (basic_block);
++  bool do_known ();
 +  bool do_extend (basic_block);
 +  bool do_loop (class loop *);
 +};
@@ -2008,6 +2124,22 @@ Interrupt handlers only use scratch registers that they saved.
 +	  && (call_used_regs[regno] || df_regs_ever_live_p (regno))
 +	  && !global_regs[regno]
 +	  && m68k_hard_regno_scratch_ok (regno));
++}
++
++/* The symbol in the address X, and the offset.  */
++
++static rtx
++m68k_symbol (rtx x, HOST_WIDE_INT *offset)
++{
++  *offset = 0;
++  if (GET_CODE (x) == CONST && GET_CODE (XEXP (x, 0)) == PLUS
++      && CONST_INT_P (XEXP (XEXP (x, 0), 1)))
++    {
++      *offset = INTVAL (XEXP (XEXP (x, 0), 1));
++      x = XEXP (XEXP (x, 0), 0);
++    }
++  return (GET_CODE (x) == SYMBOL_REF && SYMBOL_REF_TLS_MODEL (x) == 0
++	  ? x : NULL_RTX);
 +}
 +
 +void
@@ -2119,6 +2251,15 @@ Interrupt handlers only use scratch registers that they saved.
 +	return;
 +    }
 +  rtx constant = XEXP (op, 1);
++  HOST_WIDE_INT offset;
++  if (mode == SImode && GET_CODE (op) != AND && GET_CODE (op) != IOR
++      && GET_CODE (op) != XOR)
++    if (rtx symbol = m68k_symbol (constant, &offset))
++      {
++	add_use (symbol, 0, { insn, &XEXP (op, 1), position, offset, 8, mode,
++			      true });
++	return;
++      }
 +  if (!CONST_INT_P (constant)
 +      || (mode != SImode && mode != HImode && mode != QImode))
 +    return;
@@ -2168,7 +2309,9 @@ Interrupt handlers only use scratch registers that they saved.
 +  HOST_WIDE_INT base = v->symbol ? uses[0]->offset : 0;
 +
 +  for (m68k_use *use : uses)
-+    if (v->symbol)
++    if (use->operand)
++      validate_change (use->insn, use->loc, reg, true);
++    else if (v->symbol)
 +      {
 +	rtx addr = plus_constant (Pmode, reg, use->offset - base);
 +	validate_change (use->insn, use->loc,
@@ -2206,6 +2349,8 @@ Interrupt handlers only use scratch registers that they saved.
 +{
 +  if (!v->symbol)
 +    return use->gain;
++  if (use->operand && use->offset != base)
++    return 0;
 +  if (!IN_RANGE (use->offset - base, -32768, 32767))
 +    return -1000;
 +  if (use->offset != base)
@@ -2502,6 +2647,359 @@ Interrupt handlers only use scratch registers that they saved.
 +  return changed;
 +}
 +
++/* What is known of a register: the value of its part in MODE.  */
++
++struct m68k_known
++{
++  rtx value;		/* NULL when nothing is known.  */
++  machine_mode mode;
++
++  /* The value in WANTED, or NULL.  */
++  rtx in (machine_mode wanted) const
++    {
++      if (!value || GET_MODE_SIZE (mode) < GET_MODE_SIZE (wanted))
++	return NULL_RTX;
++      if (CONST_INT_P (value))
++	return gen_int_mode (INTVAL (value), wanted);
++      return wanted == SImode ? value : NULL_RTX;
++    }
++};
++
++struct m68k_known_state
++{
++  m68k_known regs[SP_REG];
++
++  void clear () { for (m68k_known &k : regs) k = { NULL_RTX, VOIDmode }; }
++  bool merge (const m68k_known_state &);
++  void update (rtx_insn *);
++  void jump (edge);
++  m68k_known result (rtx, machine_mode) const;
++};
++
++/* Keep what is the same in OTHER.  Return true if that changed anything.  */
++
++bool
++m68k_known_state::merge (const m68k_known_state &other)
++{
++  bool changed = false;
++  for (unsigned r = 0; r < SP_REG; r++)
++    {
++      m68k_known &k = regs[r];
++      if (!k.value)
++	continue;
++      bool found = false;
++      for (machine_mode mode : { SImode, HImode, QImode })
++	{
++	  rtx a = k.in (mode), b = other.regs[r].in (mode);
++	  if (a && b && rtx_equal_p (a, b))
++	    {
++	      if (mode != k.mode)
++		{
++		  k = { a, mode };
++		  changed = true;
++		}
++	      found = true;
++	      break;
++	    }
++	}
++      if (!found)
++	{
++	  k = { NULL_RTX, VOIDmode };
++	  changed = true;
++	}
++    }
++  return changed;
++}
++
++/* What is known of SRC, a value in MODE.  */
++
++m68k_known
++m68k_known_state::result (rtx src, machine_mode mode) const
++{
++  HOST_WIDE_INT offset;
++  if (CONST_INT_P (src))
++    return { gen_int_mode (INTVAL (src), mode), mode };
++  if (mode == SImode && m68k_symbol (src, &offset))
++    return { src, mode };
++  if (REG_P (src) && REGNO (src) < SP_REG && REG_NREGS (src) == 1)
++    for (machine_mode m : { SImode, HImode, QImode })
++      if (GET_MODE_SIZE (m) <= GET_MODE_SIZE (mode))
++	if (rtx value = regs[REGNO (src)].in (m))
++	  return { value, m };
++  if (GET_CODE (src) == PLUS && CONST_INT_P (XEXP (src, 1))
++      && REG_P (XEXP (src, 0)) && REGNO (XEXP (src, 0)) < SP_REG)
++    if (rtx value = regs[REGNO (XEXP (src, 0))].in (mode))
++      {
++	value = plus_constant (mode, value, INTVAL (XEXP (src, 1)));
++	if (CONST_INT_P (value) || m68k_symbol (value, &offset))
++	  return { value, mode };
++      }
++  return { NULL_RTX, VOIDmode };
++}
++
++/* What INSN does.  */
++
++void
++m68k_known_state::update (rtx_insn *insn)
++{
++  m68k_known k = { NULL_RTX, VOIDmode };
++  unsigned regno = INVALID_REGNUM;
++  if (NONJUMP_INSN_P (insn) && GET_CODE (PATTERN (insn)) == SET)
++    {
++      rtx dest = SET_DEST (PATTERN (insn));
++      if (GET_CODE (dest) == STRICT_LOW_PART)
++	dest = XEXP (dest, 0);
++      if (REG_P (dest) && REGNO (dest) < SP_REG && !fixed_regs[REGNO (dest)]
++	  && !global_regs[REGNO (dest)]
++	  && (GET_MODE (dest) == SImode || GET_MODE (dest) == HImode
++	      || GET_MODE (dest) == QImode))
++	{
++	  regno = REGNO (dest);
++	  k = result (SET_SRC (PATTERN (insn)), GET_MODE (dest));
++	}
++    }
++
++  df_ref ref;
++  FOR_EACH_INSN_DEF (ref, insn)
++    if (DF_REF_REGNO (ref) < SP_REG)
++      regs[DF_REF_REGNO (ref)] = { NULL_RTX, VOIDmode };
++  if (CALL_P (insn))
++    {
++      const function_abi abi = insn_callee_abi (insn);
++      for (unsigned r = 0; r < SP_REG; r++)
++	if (abi.clobbers_full_reg_p (r) || call_used_regs[r])
++	  regs[r] = { NULL_RTX, VOIDmode };
++    }
++  if (regno != INVALID_REGNUM)
++    regs[regno] = k;
++}
++
++/* What the jump to E tells: a register is equal to a constant.  */
++
++void
++m68k_known_state::jump (edge e)
++{
++  rtx_insn *insn = BB_END (e->src);
++  if (!JUMP_P (insn) || !any_condjump_p (insn)
++      || GET_CODE (PATTERN (insn)) != SET || EDGE_COUNT (e->src->succs) != 2
++      || EDGE_SUCC (e->src, 0)->dest == EDGE_SUCC (e->src, 1)->dest)
++    return;
++  rtx src = SET_SRC (PATTERN (insn));
++  rtx cond = XEXP (src, 0);
++  if (GET_CODE (cond) != EQ && GET_CODE (cond) != NE)
++    return;
++  rtx x = XEXP (cond, 0), y = XEXP (cond, 1);
++  if (!REG_P (x) || !DATA_REG_P (x) || !CONST_INT_P (y)
++      || (GET_MODE (x) != SImode && GET_MODE (x) != HImode
++	  && GET_MODE (x) != QImode))
++    return;
++  const bool on_true = ((XEXP (src, 1) == pc_rtx)
++			== ((e->flags & EDGE_FALLTHRU) != 0));
++  if (on_true != (GET_CODE (cond) == EQ) || regs[REGNO (x)].in (GET_MODE (x)))
++    return;
++  regs[REGNO (x)] = { gen_int_mode (INTVAL (y), GET_MODE (x)), GET_MODE (x) };
++}
++
++/* Constants and addresses that are in a register already, anywhere in the
++   function.  */
++
++bool
++pass_m68k_free_regs::do_known ()
++{
++  auto_vec<m68k_known_state> in, out;
++  auto_sbitmap reached (last_basic_block_for_fn (cfun));
++  basic_block bb;
++  edge e;
++  edge_iterator ei;
++  rtx_insn *insn, *next;
++  bool changed;
++
++  in.safe_grow_cleared (last_basic_block_for_fn (cfun));
++  out.safe_grow_cleared (last_basic_block_for_fn (cfun));
++  bitmap_clear (reached);
++  int *order = XNEWVEC (int, n_basic_blocks_for_fn (cfun));
++  const int n = pre_and_rev_post_order_compute (NULL, order, false);
++
++  do
++    {
++      changed = false;
++      for (int i = 0; i < n; i++)
++	{
++	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
++	  m68k_known_state start;
++	  bool first = true;
++	  FOR_EACH_EDGE (e, ei, bb->preds)
++	    {
++	      m68k_known_state from;
++	      if (e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
++		  || (e->flags & EDGE_COMPLEX))
++		from.clear ();
++	      else if (bitmap_bit_p (reached, e->src->index))
++		{
++		  from = out[e->src->index];
++		  from.jump (e);
++		}
++	      else
++		continue;
++	      if (first)
++		start = from;
++	      else
++		start.merge (from);
++	      first = false;
++	    }
++	  if (first)
++	    start.clear ();
++	  if (bitmap_bit_p (reached, bb->index)
++	      && !in[bb->index].merge (start))
++	    continue;
++	  if (!bitmap_bit_p (reached, bb->index))
++	    in[bb->index] = start;
++	  bitmap_set_bit (reached, bb->index);
++	  m68k_known_state now = in[bb->index];
++	  FOR_BB_INSNS (bb, insn)
++	    if (NONDEBUG_INSN_P (insn))
++	      now.update (insn);
++	  out[bb->index] = now;
++	  changed = true;
++	}
++    }
++  while (changed);
++  XDELETEVEC (order);
++
++  FOR_EACH_BB_FN (bb, cfun)
++    {
++      if (!bitmap_bit_p (reached, bb->index))
++	continue;
++      bool bb_changed = false;
++      m68k_known_state now = in[bb->index];
++      FOR_BB_INSNS_SAFE (bb, insn, next)
++	{
++	  if (!NONDEBUG_INSN_P (insn))
++	    continue;
++
++	  /* A register that gets a known value.  */
++	  if (NONJUMP_INSN_P (insn) && GET_CODE (PATTERN (insn)) == SET
++	      && !RTX_FRAME_RELATED_P (insn))
++	    {
++	      rtx dest = SET_DEST (PATTERN (insn));
++	      rtx *src = &SET_SRC (PATTERN (insn));
++	      if (GET_CODE (dest) == STRICT_LOW_PART)
++		dest = XEXP (dest, 0);
++	      machine_mode mode = GET_MODE (dest);
++	      if (REG_P (dest) && REGNO (dest) < SP_REG
++		  && !fixed_regs[REGNO (dest)] && !global_regs[REGNO (dest)]
++		  && (mode == SImode || mode == HImode || mode == QImode))
++		{
++		  rtx value = now.result (*src, mode).in (mode);
++		  rtx old = now.regs[REGNO (dest)].in (mode);
++		  if (value && old && rtx_equal_p (value, old))
++		    {
++		      if (dump_file)
++			fprintf (dump_file, "insn %d loads what is there\n",
++				 INSN_UID (insn));
++		      delete_insn (insn);
++		      bb_changed = true;
++		      continue;
++		    }
++
++		  /* It is in another register.  */
++		  HOST_WIDE_INT offset, other;
++		  rtx symbol = m68k_symbol (*src, &offset);
++		  if (value && (symbol
++				|| (CONST_INT_P (*src)
++				    && !IN_RANGE (INTVAL (*src), -128, 127))))
++		    {
++		      rtx best = NULL_RTX;
++		      for (unsigned r = 0; r < SP_REG; r++)
++			{
++			  rtx there = now.regs[r].in (mode);
++			  if (!there || (mode == QImode && r >= A0_REG))
++			    continue;
++			  if (rtx_equal_p (there, value))
++			    {
++			      best = gen_rtx_REG (mode, r);
++			      break;
++			    }
++			  if (symbol && r >= A0_REG && ADDRESS_REG_P (dest)
++			      && rtx_equal_p (m68k_symbol (there, &other),
++					      symbol)
++			      && IN_RANGE (offset - other, -32768, 32767))
++			    best = plus_constant (mode, gen_rtx_REG (mode, r),
++						  offset - other);
++			}
++		      if (best && validate_change (insn, src, best, false))
++			{
++			  if (dump_file)
++			    fprintf (dump_file, "insn %d copies a constant\n",
++				     INSN_UID (insn));
++			  remove_reg_equal_equiv_notes (insn);
++			  df_insn_rescan (insn);
++			  bb_changed = true;
++			}
++		    }
++		}
++	    }
++
++	  /* Constants and addresses that are used.  */
++	  m_values.truncate (0);
++	  find_uses (insn, 0);
++	  for (m68k_value *v : m_values)
++	    for (m68k_use &use : v->uses)
++	      {
++		int gain = 0;
++		rtx best = NULL_RTX;
++		for (unsigned r = 0; r < SP_REG; r++)
++		  {
++		    HOST_WIDE_INT offset;
++		    rtx there = now.regs[r].in (v->symbol ? SImode : use.mode);
++		    if (!there)
++		      continue;
++		    if (!v->symbol)
++		      {
++			if (r < A0_REG && use.gain > gain
++			    && rtx_equal_p (there, gen_int_mode (v->value,
++								 use.mode)))
++			  {
++			    gain = use.gain;
++			    best = gen_rtx_REG (use.mode, r);
++			  }
++			continue;
++		      }
++		    rtx symbol = m68k_symbol (there, &offset);
++		    if (!symbol || !rtx_equal_p (symbol, v->symbol)
++			|| (!use.operand && r < A0_REG))
++		      continue;
++		    const int g = m68k_use_gain (v, &use, offset);
++		    if (g <= gain)
++		      continue;
++		    gain = g;
++		    best = gen_rtx_REG (SImode, r);
++		    if (!use.operand)
++		      best = replace_equiv_address_nv
++			(*use.loc, plus_constant (Pmode, best,
++						  use.offset - offset));
++		  }
++		if (best && validate_change (insn, use.loc, best, false))
++		  {
++		    if (dump_file)
++		      fprintf (dump_file, "insn %d uses a known register\n",
++			       INSN_UID (insn));
++		    df_insn_rescan (insn);
++		    bb_changed = true;
++		  }
++	      }
++	  now.update (insn);
++	}
++      if (bb_changed)
++	{
++	  df_set_bb_dirty (bb);
++	  changed = true;
++	}
++    }
++  m_values.truncate (0);
++  return changed;
++}
++
 +/* Code without jumps.  */
 +
 +void
@@ -2564,8 +3062,13 @@ Interrupt handlers only use scratch registers that they saved.
 +	break;
 +
 +      auto_vec<m68k_use *> uses;
++      auto_vec<m68k_use> others;
++      const HOST_WIDE_INT base = best->uses[best->first].offset;
 +      for (unsigned i = best->first; i <= best->last; i++)
-+	uses.safe_push (&best->uses[i]);
++	if (best->uses[i].operand && best->uses[i].offset != base)
++	  others.safe_push (best->uses[i]);
++	else
++	  uses.safe_push (&best->uses[i]);
 +      rtx_insn *load;
 +      int from = uses[0]->position, to = uses.last ()->position;
 +      unsigned regno = best->regno;
@@ -2581,6 +3084,8 @@ Interrupt handlers only use scratch registers that they saved.
 +	      v->known = false;
 +	}
 +      best->uses.block_remove (best->first, best->last - best->first + 1);
++      for (unsigned i = 0; i < others.length (); i++)
++	best->uses.safe_insert (best->first + i, others[i]);
 +      best->known = false;
 +    }
 +  df_set_bb_dirty (bb);
@@ -2743,6 +3248,8 @@ Interrupt handlers only use scratch registers that they saved.
 +  basic_block bb;
 +  bool changed = false;
 +
++  /* Registers live longer after this, their notes have to be made again.  */
++  df_note_add_problem ();
 +  df_analyze ();
 +  FOR_EACH_BB_FN (bb, cfun)
 +    if (do_extend (bb))
@@ -2758,6 +3265,8 @@ Interrupt handlers only use scratch registers that they saved.
 +  if (m68k_narrow ().run ())
 +    df_analyze ();
 +  if (m68k_demand ().run ())
++    df_analyze ();
++  if (do_known ())
 +    df_analyze ();
 +  changed = false;
 +  loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
@@ -2776,6 +3285,9 @@ Interrupt handlers only use scratch registers that they saved.
 +    }
 +  FOR_EACH_BB_FN (bb, cfun)
 +    do_block (bb);
++  /* What was loaded in one block is there in the next one.  */
++  df_analyze ();
++  do_known ();
 +  return 0;
 +}
 +
@@ -3156,17 +3668,18 @@ Interrupt handlers only use scratch registers that they saved.
    asm_fprintf (FILE, "\tlea %LLP%d,%Ra0\n\tjsr mcount\n", (LABELNO))
 --- a/gcc/config/m68k/m68k.md
 +++ b/gcc/config/m68k/m68k.md
-@@ -116,6 +116,9 @@
+@@ -116,6 +116,10 @@
     (UNSPEC_TIE 5)
     (UNSPEC_RELOC16 6)
     (UNSPEC_RELOC32 7)
 +   (UNSPEC_BYTE_PAIR 8)
 +   (UNSPEC_HIGH_BYTE 9)
 +   (UNSPEC_DIVU 10)
++   (UNSPEC_BYTES 11)
    ])
  
  ;; UNSPEC_VOLATILE usage:
-@@ -3129,8 +3132,14 @@
+@@ -3129,8 +3133,14 @@
    [(set (match_operand:SI 0 "nonimmediate_operand" "")
  	(mult:SI (match_operand:SI 1 "general_operand" "")
  		 (match_operand:SI 2 "general_operand" "")))]
@@ -3183,7 +3696,7 @@ Interrupt handlers only use scratch registers that they saved.
  
  (define_insn "*mulsi3_68020"
    [(set (match_operand:SI 0 "nonimmediate_operand" "=d")
-@@ -3522,8 +3531,15 @@
+@@ -3522,8 +3532,15 @@
                    (match_operand:SI 2 "general_src_operand" "")))
       (set (match_operand:SI 3 "register_operand" "")
            (mod:SI (match_dup 1) (match_dup 2)))])]
@@ -3201,7 +3714,7 @@ Interrupt handlers only use scratch registers that they saved.
  
  (define_insn ""
    [(set (match_operand:SI 0 "register_operand" "=d")
-@@ -3564,8 +3580,15 @@
+@@ -3564,8 +3581,15 @@
                     (match_operand:SI 2 "general_src_operand" "dmSTK")))
       (set (match_operand:SI 3 "register_operand" "=d")
            (umod:SI (match_dup 1) (match_dup 2)))])]
@@ -3219,7 +3732,7 @@ Interrupt handlers only use scratch registers that they saved.
  
  (define_insn ""
    [(set (match_operand:SI 0 "register_operand" "=d")
-@@ -3599,6 +3622,17 @@
+@@ -3599,6 +3623,17 @@
      return "divul%.l %2,%3:%0";
  })
  
@@ -3237,10 +3750,14 @@ Interrupt handlers only use scratch registers that they saved.
  (define_insn "divmodhi4"
    [(set (match_operand:HI 0 "register_operand" "=d")
  	(div:HI (match_operand:HI 1 "general_operand" "0")
-@@ -5893,6 +5927,39 @@
-   return "subq%.l #1,%0\;cmp%.l #-1,%0\;jne %l1";
- })
- 
+@@ -5890,7 +5925,40 @@
+     return "dbra %0,%l1\;clr%.w %0\;subq%.l #1,%0\;jcc %l1";
+   if (GET_CODE (operands[0]) == MEM)
+     return "subq%.l #1,%0\;jcc %l1";
+-  return "subq%.l #1,%0\;cmp%.l #-1,%0\;jne %l1";
++  return "subq%.l #1,%0\;cmp%.w #-1,%0\;jne %l1";
++})
++
 +;; The same, when the counter is known to fit in 16 bits.  The high word of the
 +;; counter stays zero, the register is dead after the loop.
 +(define_insn "*dbne_si_short"
@@ -3260,7 +3777,7 @@ Interrupt handlers only use scratch registers that they saved.
 +    return "dbra %0,%l1";
 +  if (GET_CODE (operands[0]) == MEM)
 +    return "subq%.l #1,%0\;jcc %l1";
-+  return "subq%.l #1,%0\;cmp%.l #-1,%0\;jne %l1";
++  return "subq%.l #1,%0\;cmp%.w #-1,%0\;jne %l1";
 +})
 +
 +;; Used by the doloop pass.  See m68k_can_use_doloop_p.
@@ -3272,12 +3789,19 @@ Interrupt handlers only use scratch registers that they saved.
 +  if (!m68k_expand_doloop_end (operands[0], operands[1]))
 +    FAIL;
 +  DONE;
-+})
-+
- ;; Two dbra patterns that use REG_NOTES info generated by strength_reduce.
+ })
  
- (define_insn "*dbge_hi"
-@@ -6870,3 +6937,548 @@
+ ;; Two dbra patterns that use REG_NOTES info generated by strength_reduce.
+@@ -5946,7 +6014,7 @@
+     return "dbra %0,%l1\;clr%.w %0\;subq%.l #1,%0\;jcc %l1";
+   if (GET_CODE (operands[0]) == MEM)
+     return "subq%.l #1,%0\;jcc %l1";
+-  return "subq%.l #1,%0\;cmp%.l #-1,%0\;jne %l1";
++  return "subq%.l #1,%0\;cmp%.w #-1,%0\;jne %l1";
+ })
+ 
+ (define_expand "sibcall"
+@@ -6870,3 +6938,628 @@
     (set (pc) (if_then_else (match_op_dup 1 [(subreg:HI (match_dup 0) 2) (const_int 0)])
  			   (match_dup 2) (match_dup 3)))]
    "")
@@ -3334,6 +3858,86 @@ Interrupt handlers only use scratch registers that they saved.
 +			       UNSPEC_BYTE_PAIR))))]
 +  "TUNE_68000_10 && STRICT_ALIGNMENT"
 +  "moveq #0,%0\;move%.b %2,%-\;move%.w %+,%0\;move%.b %1,%0")
++
++;; 32 bits at any address: 68 cycles, instead of more than 120 with shifts.
++;; These are bit fields for the compiler and not a movmisalignsi, because that
++;; would be used to copy memory too.
++(define_expand "extzvmisalignsi"
++  [(set (match_operand:SI 0 "register_operand" "")
++	(zero_extract:SI (match_operand:BLK 1 "memory_operand" "")
++			 (match_operand:SI 2 "const_int_operand" "")
++			 (match_operand:SI 3 "const_int_operand" "")))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++{
++  if (INTVAL (operands[2]) != 32 || operands[3] != const0_rtx)
++    FAIL;
++  emit_insn (gen_load_bytes (operands[0],
++			     adjust_address (operands[1], SImode, 0)));
++  DONE;
++})
++
++(define_expand "extvmisalignsi"
++  [(set (match_operand:SI 0 "register_operand" "")
++	(sign_extract:SI (match_operand:BLK 1 "memory_operand" "")
++			 (match_operand:SI 2 "const_int_operand" "")
++			 (match_operand:SI 3 "const_int_operand" "")))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++{
++  if (INTVAL (operands[2]) != 32 || operands[3] != const0_rtx)
++    FAIL;
++  emit_insn (gen_load_bytes (operands[0],
++			     adjust_address (operands[1], SImode, 0)));
++  DONE;
++})
++
++(define_expand "insvmisalignsi"
++  [(set (zero_extract:SI (match_operand:BLK 0 "memory_operand" "")
++			 (match_operand:SI 1 "const_int_operand" "")
++			 (match_operand:SI 2 "const_int_operand" ""))
++	(match_operand:SI 3 "general_operand" ""))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++{
++  if (INTVAL (operands[1]) != 32 || operands[2] != const0_rtx
++      || CONST_INT_P (operands[3]))
++    FAIL;
++  emit_insn (gen_store_bytes (adjust_address (operands[0], SImode, 0),
++			      force_reg (SImode, operands[3])));
++  DONE;
++})
++
++(define_insn "load_bytes"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(unspec:SI [(match_operand:SI 1 "memory_operand" "o>")] UNSPEC_BYTES))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++{
++  rtx ops[5] = { operands[0] };
++  for (int i = 0; i < 4; i++)
++    ops[i + 1] = (GET_CODE (XEXP (operands[1], 0)) == POST_INC
++		  ? gen_rtx_MEM (QImode, gen_rtx_POST_INC (Pmode,
++						XEXP (XEXP (operands[1], 0), 0)))
++		  : adjust_address (operands[1], QImode, i));
++  output_asm_insn ("move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0\;swap %0",
++		   ops);
++  output_asm_insn ("move%.b %3,%-\;move%.w %+,%0\;move%.b %4,%0", ops);
++  return "";
++})
++
++(define_insn "store_bytes"
++  [(set (match_operand:SI 0 "memory_operand" "=o>")
++	(unspec:SI [(match_operand:SI 1 "register_operand" "d")] UNSPEC_BYTES))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++{
++  rtx ops[5] = { operands[1] };
++  for (int i = 0; i < 4; i++)
++    ops[i + 1] = (GET_CODE (XEXP (operands[0], 0)) == POST_INC
++		  ? gen_rtx_MEM (QImode, gen_rtx_POST_INC (Pmode,
++						XEXP (XEXP (operands[0], 0), 0)))
++		  : adjust_address (operands[0], QImode, i));
++  output_asm_insn ("swap %0\;move%.w %0,%-\;move%.b %+,%1\;move%.b %0,%2\;swap %0",
++		   ops);
++  output_asm_insn ("move%.w %0,%-\;move%.b %+,%3\;move%.b %0,%4", ops);
++  return "";
++})
 +
 +;; Little endian
 +(define_insn "*load_byte_pair_swapped"
