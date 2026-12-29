@@ -420,7 +420,19 @@ Interrupt handlers only use scratch registers that they saved.
    if (side_effects_p (dest))
        dest = NULL_RTX;
  
-@@ -5520,6 +5754,12 @@
+@@ -3079,8 +3313,11 @@
+    : TUNE_CFV2 ? 8				\
+    : TARGET_COLDFIRE ? 2 : 8)
+ 
++/* On the 68000 this is only compared with a multiplication and shifts.  That
++   takes 158 cycles against 62, but MULW_COST says 20.  */
+ #define DIVW_COST				\
+   (TARGET_CF_HWDIV ? 11				\
++   : TUNE_68000_10 && speed ? 30		\
+    : TUNE_68000_10 || TARGET_COLDFIRE ? 12 : 27)
+ 
+     case PLUS:
+@@ -5520,6 +5757,12 @@
    if (!side_effects_p (operands[0]))
      flags_operand1 = operands[0];
    flags_valid = FLAGS_VALID_YES;
@@ -433,7 +445,7 @@ Interrupt handlers only use scratch registers that they saved.
    return "and%.l %2,%0";
  }
  
-@@ -5612,6 +5852,16 @@
+@@ -5612,6 +5855,16 @@
      return "jsr %a0";
  }
  
@@ -450,7 +462,7 @@ Interrupt handlers only use scratch registers that they saved.
  /* Likewise sibling calls.  */
  
  const char *
-@@ -7258,6 +7508,3175 @@
+@@ -7258,6 +7511,4132 @@
    return default_mode_for_floating_type (ti);
  }
  
@@ -553,19 +565,36 @@ Interrupt handlers only use scratch registers that they saved.
 +      /* Divide the high word, then the rest of that with the low word.  */
 +      rtx high = expand_simple_binop (SImode, LSHIFTRT, number, GEN_INT (16),
 +				      NULL_RTX, 1, OPTAB_DIRECT);
++      /* FIRST has the rest in its low word.  A high word that is smaller than
++	 the divisor is already that, which saves the first divu.  */
 +      rtx first = gen_reg_rtx (SImode);
-+      emit_insn (gen_m68k_divu (first, high, divisor));
-+      rtx second = gen_reg_rtx (SImode);
-+      emit_move_insn (second, first);
++      emit_move_insn (first, high);
++      rtx_code_label *small = NULL;
++      if (optimize_insn_for_speed_p ())
++	{
++	  small = gen_label_rtx ();
++	  /* Not with the register DIVISOR: reload can put the constant back in
++	     there, as the first operand, and that is no valid instruction.  */
++	  emit_cmp_and_jump_insns (gen_lowpart (HImode, high),
++				   gen_int_mode (INTVAL (operands[2]), HImode),
++				   LTU, NULL_RTX, HImode, 1, small,
++				   profile_probability::likely ());
++	}
++      rtx tmp1 = gen_reg_rtx (SImode);
++      emit_insn (gen_m68k_divu (tmp1, high, divisor));
++      emit_move_insn (first, gen_rtx_ROTATE (SImode, tmp1, GEN_INT (16)));
++      if (small)
++	emit_label (small);
++      rtx second = expand_simple_binop (SImode, ROTATE, first, GEN_INT (16),
++					NULL_RTX, 1, OPTAB_DIRECT);
++      second = copy_to_reg (second);
 +      emit_insn (gen_movstricthi (gen_lowpart (HImode, second),
 +				  gen_lowpart (HImode, number)));
 +      rtx both = gen_reg_rtx (SImode);
 +      emit_insn (gen_m68k_divu (both, second, divisor));
 +
-+      quotient = expand_simple_binop (SImode, ROTATE, first, GEN_INT (16),
-+				      NULL_RTX, 1, OPTAB_DIRECT);
 +      rtx tmp = gen_reg_rtx (SImode);
-+      emit_move_insn (tmp, quotient);
++      emit_move_insn (tmp, first);
 +      emit_insn (gen_movstricthi (gen_lowpart (HImode, tmp),
 +				  gen_lowpart (HImode, both)));
 +      quotient = tmp;
@@ -1267,6 +1296,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  void need_call (rtx_insn *);
 +  void update (rtx_insn *);
 +  bool change (rtx_insn *, rtx);
++  bool two_shifts (rtx_insn *);
 +  bool change_insn (rtx_insn *);
 +};
 +
@@ -1337,6 +1367,12 @@ Interrupt handlers only use scratch registers that they saved.
 +    case XOR:
 +      need (XEXP (x, 0), bits, mode);
 +      need (XEXP (x, 1), bits, mode);
++      return;
++
++    case ROTATE:
++      if (mode != SImode || XEXP (x, 1) != GEN_INT (16))
++	break;
++      need (XEXP (x, 0), ((bits >> 16) | (bits << 16)) & all, mode);
 +      return;
 +
 +    case ASHIFT:
@@ -1485,6 +1521,97 @@ Interrupt handlers only use scratch registers that they saved.
 +  return true;
 +}
 +
++/* Two shifts of the same register, INSN and the one before it.  Every bit takes
++   2 cycles.  lsr.w #4,d0 lsl.w #3,d0 is lsr.w #1,d0 and.w #$7ff8,d0, and
++   two times the same shift is one.  */
++
++bool
++m68k_demand::two_shifts (rtx_insn *insn)
++{
++  rtx_insn *prev = prev_nonnote_nondebug_insn (insn);
++  if (!prev || !NONJUMP_INSN_P (prev)
++      || BLOCK_FOR_INSN (prev) != BLOCK_FOR_INSN (insn)
++      || RTX_FRAME_RELATED_P (prev) || GET_CODE (PATTERN (prev)) != SET)
++    return false;
++  rtx to = SET_DEST (PATTERN (insn));
++  if (!rtx_equal_p (to, SET_DEST (PATTERN (prev))))
++    return false;
++  rtx first = SET_SRC (PATTERN (prev)), second = SET_SRC (PATTERN (insn));
++  scalar_int_mode mode;
++  if (!is_a <scalar_int_mode> (GET_MODE (second), &mode)
++      || GET_MODE (first) != mode || !BINARY_P (first)
++      || !rtx_equal_p (XEXP (first, 0), XEXP (second, 0))
++      || !CONST_INT_P (XEXP (first, 1)))
++    return false;
++  const rtx_code code1 = GET_CODE (first), code2 = GET_CODE (second);
++  const int bits = GET_MODE_BITSIZE (mode);
++  const HOST_WIDE_INT n1 = INTVAL (XEXP (first, 1));
++  const HOST_WIDE_INT n2 = INTVAL (XEXP (second, 1));
++  if (!IN_RANGE (n1, 1, bits - 1) || !IN_RANGE (n2, 1, bits - 1))
++    return false;
++
++  rtx x = XEXP (second, 0), shift, rest = NULL_RTX;
++  if (code1 == code2 && (code1 == ROTATE || code1 == ROTATERT
++			 || code1 == ASHIFT || code1 == LSHIFTRT
++			 || code1 == ASHIFTRT))
++    {
++      if ((code1 == ROTATE || code1 == ROTATERT) && n1 + n2 == bits)
++	{
++	  delete_insn (prev);
++	  delete_insn (insn);
++	  return true;
++	}
++      if (n1 + n2 > 8)
++	return false;
++      if ((code1 == ROTATE || code1 == ROTATERT) && n1 + n2 >= bits)
++	return false;
++      shift = gen_rtx_fmt_ee (code1, mode, x, GEN_INT (n1 + n2));
++    }
++  else if (mode != SImode && n1 <= 8 && n2 <= 8
++	   && ((code1 == LSHIFTRT && code2 == ASHIFT)
++	       || (code1 == ASHIFT && code2 == LSHIFTRT)))
++    {
++      const unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++      const unsigned HOST_WIDE_INT mask
++	= (code1 == LSHIFTRT ? ((all >> n1) << n2) & all
++	   : ((all << n1) & all) >> n2);
++      const rtx_code code = n1 > n2 ? code1 : code2;
++      shift = (n1 == n2 ? NULL_RTX
++	       : gen_rtx_fmt_ee (code, mode, x, GEN_INT (abs_hwi (n1 - n2))));
++      rest = gen_rtx_AND (mode, x, gen_int_mode (mask, mode));
++    }
++  else
++    return false;
++
++  if (rest && shift)
++    {
++      validate_change (prev, &SET_SRC (PATTERN (prev)), shift, true);
++      validate_change (insn, &SET_SRC (PATTERN (insn)), rest, true);
++      if (!apply_change_group ())
++	return false;
++      remove_reg_equal_equiv_notes (prev);
++      df_insn_rescan (prev);
++    }
++  else
++    {
++      if (!validate_change (prev, &SET_SRC (PATTERN (prev)),
++			    rest ? rest : shift, false))
++	return false;
++      remove_reg_equal_equiv_notes (prev);
++      df_insn_rescan (prev);
++      if (dump_file)
++	fprintf (dump_file, "insn %d is in the shift before it\n",
++		 INSN_UID (insn));
++      delete_insn (insn);
++      return true;
++    }
++  if (dump_file)
++    fprintf (dump_file, "insn %d has two shifts\n", INSN_UID (insn));
++  remove_reg_equal_equiv_notes (insn);
++  df_insn_rescan (insn);
++  return true;
++}
++
 +bool
 +m68k_demand::change_insn (rtx_insn *insn)
 +{
@@ -1550,6 +1677,61 @@ Interrupt handlers only use scratch registers that they saved.
 +		 INSN_UID (insn));
 +      delete_insn (insn);
 +      return true;
++    }
++
++  if (TUNE_68000_10 && same && b && CONST_INT_P (b) && two_shifts (insn))
++    return true;
++
++  /* move.b (a0),d0 and.b #7,d0 is 4 cycles faster as moveq #7,d0
++     and.b (a0),d0.  */
++  if (TUNE_68000_10 && same && (mode == QImode || mode == HImode)
++      && (GET_CODE (src) == AND || GET_CODE (src) == IOR)
++      && CONST_INT_P (b) && (!strict || (now & ~part) == 0))
++    {
++      const HOST_WIDE_INT value = trunc_int_for_mode (INTVAL (b), mode);
++      rtx_insn *prev = prev_nonnote_nondebug_insn (insn);
++      rtx set = (prev && NONJUMP_INSN_P (prev)
++		 && BLOCK_FOR_INSN (prev) == BLOCK_FOR_INSN (insn)
++		 && !RTX_FRAME_RELATED_P (prev)
++		 && GET_CODE (PATTERN (prev)) == SET
++		 ? PATTERN (prev) : NULL_RTX);
++      rtx to = set ? SET_DEST (set) : NULL_RTX;
++      if (to && GET_CODE (to) == STRICT_LOW_PART)
++	to = XEXP (to, 0);
++      if (IN_RANGE (value, -128, 127)
++	  && to && REG_P (to) && REGNO (to) == REGNO (x)
++	  && GET_MODE (to) == mode
++	  && MEM_P (SET_SRC (set)) && !MEM_VOLATILE_P (SET_SRC (set))
++	  && !reg_overlap_mentioned_p (gen_rtx_REG (SImode, REGNO (x)),
++				       SET_SRC (set)))
++	{
++	  rtx mem = SET_SRC (set);
++	  rtx low = gen_rtx_REG (mode, REGNO (x));
++	  validate_change (prev, &PATTERN (prev),
++			   gen_rtx_SET (gen_rtx_REG (SImode, REGNO (x)),
++					GEN_INT (value)), true);
++	  validate_change (insn, &PATTERN (insn),
++			   gen_rtx_SET (low, gen_rtx_fmt_ee (GET_CODE (src),
++							     mode, low, mem)),
++			   true);
++	  if (apply_change_group ())
++	    {
++	      if (dump_file)
++		fprintf (dump_file, "insn %d has the constant first\n",
++			 INSN_UID (insn));
++	      rtx note;
++	      while ((note = find_reg_note (prev, REG_INC, NULL_RTX)))
++		{
++		  add_reg_note (insn, REG_INC, XEXP (note, 0));
++		  remove_note (prev, note);
++		}
++	      remove_reg_equal_equiv_notes (prev);
++	      remove_reg_equal_equiv_notes (insn);
++	      df_insn_rescan (prev);
++	      df_insn_rescan (insn);
++	      return true;
++	    }
++	}
 +    }
 +
 +  /* What is in the rest of the register does not matter.  */
@@ -1646,6 +1828,23 @@ Interrupt handlers only use scratch registers that they saved.
 +
 +    case ASHIFTRT:
 +    case LSHIFTRT:
++      /* swap without the clr.w or ext.l.  */
++      if (same && b == GEN_INT (16))
++	return change (insn, gen_rtx_SET (x, gen_rtx_ROTATE (SImode, a, b)));
++      if (same && CONST_INT_P (b) && IN_RANGE (INTVAL (b), 17, 24))
++	{
++	  rtx left = GEN_INT (INTVAL (b) - 16);
++	  if (!change (insn, gen_rtx_SET (x, gen_rtx_ROTATE (SImode, a,
++							     GEN_INT (16)))))
++	    return false;
++	  rtx_insn *shift
++	    = emit_insn_after (gen_rtx_SET (low, gen_rtx_fmt_ee (GET_CODE (src),
++								 HImode, low,
++								 left)), insn);
++	  INSN_LOCATION (shift) = INSN_LOCATION (insn);
++	  update (shift);
++	  return true;
++	}
 +      if (!same || !CONST_INT_P (b) || !IN_RANGE (INTVAL (b), 1, 8)
 +	  || ((bits << INTVAL (b)) & ~word) != 0)
 +	return false;
@@ -1687,6 +1886,16 @@ Interrupt handlers only use scratch registers that they saved.
 +	if (global_regs[r]
 +	    || (all && REGNO_REG_SET_P (df_get_live_out (block), r)))
 +	  m_now.bits[r] = GET_MODE_MASK (SImode);
++      /* A function that returns 8 or 16 bits does not promise more.  */
++      rtx result = crtl->return_rtx;
++      edge last = (EDGE_COUNT (block->succs) == 1
++		   ? EDGE_SUCC (block, 0) : NULL);
++      if (last && last->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++	  && !(last->flags & EDGE_COMPLEX) && returnjump_p (BB_END (block))
++	  && !global_regs[D0_REG] && !crtl->calls_eh_return
++	  && result && REG_P (result) && REGNO (result) == D0_REG
++	  && REG_NREGS (result) == 1)
++	m_now.bits[0] &= GET_MODE_MASK (GET_MODE (result));
 +    };
 +
 +  /* What is needed at the start of every block.  It only gets more, so this
@@ -1716,7 +1925,7 @@ Interrupt handlers only use scratch registers that they saved.
 +      bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
 +      at_end (bb);
 +      FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
-+	if (NONDEBUG_INSN_P (insn))
++	if (NONDEBUG_INSN_P (insn) && !insn->deleted ())
 +	  {
 +	    if (change_insn (insn))
 +	      bb_changed = true;
@@ -3312,6 +3521,7 @@ Interrupt handlers only use scratch registers that they saved.
 +  HOST_WIDE_INT offset;	/* From the value at the start.  */
 +  int size;
 +  bool alone;		/* The only use in the instruction.  */
++  rtx *same;		/* The input of an operation in memory, or NULL.  */
 +};
 +
 +const pass_data pass_data_m68k_autoinc =
@@ -3345,7 +3555,7 @@ Interrupt handlers only use scratch registers that they saved.
 +			      bool dead)
 +{
 +  unsigned n = refs.length ();
-+  if (n < 2 || (n < 1 && adds.is_empty ()))
++  if (n == 0 || (n < 2 && adds.is_empty ()))
 +    return;
 +
 +  /* What it costs now.  */
@@ -3403,6 +3613,11 @@ Interrupt handlers only use scratch registers that they saved.
 +	continue;
 +      validate_change (refs[i].insn, refs[i].loc,
 +		       replace_equiv_address_nv (mem, addr), true);
++      /* Only the output has the (a0)+, see operands_match_p.  */
++      if (refs[i].same)
++	validate_change (refs[i].insn, refs[i].same,
++			 replace_equiv_address_nv (mem, inc[i] ? reg : addr),
++			 true);
 +    }
 +  if (!apply_change_group ())
 +    return;
@@ -3493,11 +3708,22 @@ Interrupt handlers only use scratch registers that they saved.
 +	    {
 +	      m68k_ref ref = { insn, loc, offset + total,
 +			       (int) GET_MODE_SIZE (GET_MODE (x)),
-+			       true };
++			       true, NULL };
 +	      refs.safe_push (ref);
 +	    }
 +	}
 +      unsigned found = refs.length () - first;
++      /* add.w d0,(a0) has the address one time.  */
++      if (good && found == 2 && uses == 2 && set
++	  && GET_CODE (PATTERN (insn)) == SET && MEM_P (SET_DEST (set))
++	  && (BINARY_P (SET_SRC (set)) || UNARY_P (SET_SRC (set)))
++	  && rtx_equal_p (XEXP (SET_SRC (set), 0), SET_DEST (set)))
++	{
++	  refs.truncate (first + 1);
++	  refs[first].loc = &SET_DEST (set);
++	  refs[first].same = &XEXP (SET_SRC (set), 0);
++	  found = uses = 1;
++	}
 +      if (good && found == uses)
 +	{
 +	  for (unsigned i = first; i < refs.length (); i++)
@@ -3519,17 +3745,760 @@ Interrupt handlers only use scratch registers that they saved.
 +	     !REGNO_REG_SET_P (df_get_live_out (bb), regno));
 +}
 +
++/* INSN puts a constant in X, in a loop of one block that needs X for nothing
++   else.  Do that in front of the loop.  */
++
++static void
++m68k_out_of_loop (rtx_insn *insn, rtx x)
++{
++  basic_block bb = BLOCK_FOR_INSN (insn);
++  if (!find_edge (bb, bb) || EDGE_COUNT (bb->preds) != 2
++      || REGNO_REG_SET_P (df_get_live_in (bb), REGNO (x)))
++    return;
++  edge e, entry = NULL;
++  edge_iterator ei;
++  FOR_EACH_EDGE (e, ei, bb->preds)
++    if (e->src != bb)
++      entry = e;
++  basic_block before = entry->src;
++  if (before == ENTRY_BLOCK_PTR_FOR_FN (cfun) || (entry->flags & EDGE_COMPLEX)
++      || !single_succ_p (before))
++    return;
++  int sets = 0;
++  rtx_insn *i;
++  FOR_BB_INSNS (bb, i)
++    if (NONDEBUG_INSN_P (i) && (CALL_P (i) || reg_set_p (x, i)))
++      sets++;
++  if (sets != 1)
++    return;
++
++  rtx_insn *end = BB_END (before);
++  rtx pattern = copy_insn (PATTERN (insn));
++  if (JUMP_P (end))
++    emit_insn_before_setloc (pattern, end, INSN_LOCATION (insn));
++  else
++    emit_insn_after_setloc (pattern, end, INSN_LOCATION (insn));
++  delete_insn (insn);
++  bitmap_set_bit (df_get_live_out (before), REGNO (x));
++  bitmap_set_bit (df_get_live_in (bb), REGNO (x));
++  bitmap_set_bit (df_get_live_out (bb), REGNO (x));
++  df_set_bb_dirty (before);
++  df_set_bb_dirty (bb);
++}
++
++/* move.w (a0),d0 eor.w d1,d0 move.w d0,(a0)+ is eor.w d1,(a0)+.  GCC makes the
++   (a0)+ before it combines instructions, and then does not see that it is the
++   same address.  A constant goes in the register that was used for the value,
++   from there m68k_free_regs can take it out of a loop.  */
++
++static bool
++m68k_change_in_place (rtx_insn *store)
++{
++  rtx set = single_set (store);
++  if (!set || !NONJUMP_INSN_P (store) || !MEM_P (SET_DEST (set))
++      || GET_CODE (XEXP (SET_DEST (set), 0)) != POST_INC
++      || MEM_VOLATILE_P (SET_DEST (set))
++      || !REG_P (SET_SRC (set)) || !DATA_REG_P (SET_SRC (set)))
++    return false;
++  rtx mem = SET_DEST (set), x = SET_SRC (set);
++  machine_mode mode = GET_MODE (mem);
++  if (mode != QImode && mode != HImode && mode != SImode)
++    return false;
++
++  rtx_insn *op = prev_nonnote_nondebug_insn (store);
++  rtx_insn *load = op ? prev_nonnote_nondebug_insn (op) : NULL;
++  if (!load || !NONJUMP_INSN_P (op) || !NONJUMP_INSN_P (load)
++      || BLOCK_FOR_INSN (op) != BLOCK_FOR_INSN (store)
++      || BLOCK_FOR_INSN (load) != BLOCK_FOR_INSN (store)
++      || GET_CODE (PATTERN (op)) != SET || GET_CODE (PATTERN (load)) != SET)
++    return false;
++  rtx from = SET_SRC (PATTERN (load)), src = SET_SRC (PATTERN (op));
++  if (!rtx_equal_p (SET_DEST (PATTERN (load)), x)
++      || !rtx_equal_p (SET_DEST (PATTERN (op)), x)
++      || !MEM_P (from) || GET_MODE (from) != mode || MEM_VOLATILE_P (from)
++      || !rtx_equal_p (XEXP (from, 0), XEXP (XEXP (mem, 0), 0)))
++    return false;
++  const rtx_code code = GET_CODE (src);
++  if ((code != PLUS && code != MINUS && code != AND && code != IOR
++       && code != XOR)
++      || !rtx_equal_p (XEXP (src, 0), x))
++    return false;
++  rtx value = XEXP (src, 1);
++  const bool constant = CONST_INT_P (value);
++  if (!constant && (!REG_P (value) || !DATA_REG_P (value)
++		    || REGNO (value) == REGNO (x)))
++    return false;
++
++  /* The value is not used after this.  */
++  auto_bitmap live;
++  bitmap_copy (live, df_get_live_out (BLOCK_FOR_INSN (store)));
++  df_simulate_initialize_backwards (BLOCK_FOR_INSN (store), live);
++  for (rtx_insn *i = BB_END (BLOCK_FOR_INSN (store)); i != store;
++       i = PREV_INSN (i))
++    df_simulate_one_insn_backwards (BLOCK_FOR_INSN (store), i, live);
++  if (REGNO_REG_SET_P (live, REGNO (x)))
++    return false;
++
++  const bool quick = (constant && (code == PLUS || code == MINUS)
++		      && IN_RANGE (abs_hwi (INTVAL (value)), 1, 8));
++  const bool in_reg = constant && !quick;
++  rtx result = gen_rtx_fmt_ee (code, mode, copy_rtx (from),
++			       in_reg ? copy_rtx (x) : value);
++  if (in_reg)
++    validate_change (op, &SET_SRC (PATTERN (op)), value, true);
++  /* Only the output has the (a0)+, see operands_match_p.  */
++  validate_change (store, &SET_SRC (set), result, true);
++  if (!apply_change_group ())
++    return false;
++  remove_reg_equal_equiv_notes (op);
++  remove_reg_equal_equiv_notes (store);
++  df_insn_rescan (store);
++  if (in_reg)
++    df_insn_rescan (op);
++  else
++    delete_insn (op);
++  delete_insn (load);
++  if (in_reg)
++    m68k_out_of_loop (op, x);
++  return true;
++}
++
++/* move.b (a0)+,d0 move.b d0,(a1)+ is move.b (a0)+,(a1)+ when nothing needs d0
++   after it.  GCC does this before it knows about the (a0)+.  */
++
++static bool
++m68k_move_memory (rtx_insn *store)
++{
++  rtx_insn *load = prev_nonnote_nondebug_insn (store);
++  if (!load || !NONJUMP_INSN_P (store) || !NONJUMP_INSN_P (load)
++      || BLOCK_FOR_INSN (load) != BLOCK_FOR_INSN (store)
++      || RTX_FRAME_RELATED_P (load) || RTX_FRAME_RELATED_P (store)
++      || GET_CODE (PATTERN (load)) != SET || GET_CODE (PATTERN (store)) != SET)
++    return false;
++  rtx x = SET_DEST (PATTERN (load)), from = SET_SRC (PATTERN (load));
++  rtx to = SET_DEST (PATTERN (store));
++  machine_mode mode = GET_MODE (x);
++  if (!REG_P (x) || !DATA_REG_P (x) || !MEM_P (from) || !MEM_P (to)
++      || (mode != QImode && mode != HImode && mode != SImode)
++      || !rtx_equal_p (SET_SRC (PATTERN (store)), x)
++      || MEM_VOLATILE_P (from) || MEM_VOLATILE_P (to)
++      || reg_overlap_mentioned_p (x, to))
++    return false;
++  /* The address of the store has to be the same before the load.  */
++  rtx note;
++  for (note = REG_NOTES (load); note; note = XEXP (note, 1))
++    if (REG_NOTE_KIND (note) == REG_INC
++	&& reg_mentioned_p (XEXP (note, 0), to))
++      return false;
++  for (note = REG_NOTES (store); note; note = XEXP (note, 1))
++    if (REG_NOTE_KIND (note) == REG_INC
++	&& reg_mentioned_p (XEXP (note, 0), from))
++      return false;
++
++  basic_block bb = BLOCK_FOR_INSN (store);
++  auto_bitmap live;
++  bitmap_copy (live, df_get_live_out (bb));
++  df_simulate_initialize_backwards (bb, live);
++  for (rtx_insn *i = BB_END (bb); i != store; i = PREV_INSN (i))
++    df_simulate_one_insn_backwards (bb, i, live);
++  if (REGNO_REG_SET_P (live, REGNO (x)))
++    return false;
++
++  if (!validate_change (store, &SET_SRC (PATTERN (store)), from, false))
++    return false;
++  while ((note = find_reg_note (load, REG_INC, NULL_RTX)))
++    {
++      add_reg_note (store, REG_INC, XEXP (note, 0));
++      remove_note (load, note);
++    }
++  remove_reg_equal_equiv_notes (store);
++  df_insn_rescan (store);
++  delete_insn (load);
++  return true;
++}
++
++/* An address that m68k_split_pointers can change.  */
++struct m68k_split_ref
++{
++  rtx_insn *insn;
++  rtx *loc;		/* The MEM.  */
++  int other;		/* The second register, or -1.  */
++  HOST_WIDE_INT offset;
++};
++
++/* BB is a loop of one block.  When the loop adds a constant to a register that
++   is used in more than one address, like
++
++	move.b (a0,d0.l),(a1,d0.l)
++	addq.l #1,d0
++
++   or
++
++	move.b -1(a0),(a0,d1.l)
++	addq.l #1,a0
++
++   give every address its own register, so that m68k_autoinc can make
++   move.b (a0)+,(a1)+ of it, 12 cycles instead of 36.  The loop optimizer of GCC
++   does not know that the addition is free.  */
++
++static bool
++m68k_split_pointers (basic_block bb, unsigned x)
++{
++  edge e, entry = NULL;
++  edge_iterator ei;
++  rtx reg = gen_rtx_REG (Pmode, x);
++  FOR_EACH_EDGE (e, ei, bb->preds)
++    if (e->src != bb)
++      entry = e;
++  bool live_after = false;
++  FOR_EACH_EDGE (e, ei, bb->succs)
++    if (e->dest != bb && REGNO_REG_SET_P (df_get_live_in (e->dest), x))
++      live_after = true;
++
++  /* The addition and the addresses.  */
++  rtx_insn *insn, *add = NULL;
++  HOST_WIDE_INT step = 0;
++  bool other_use = false, has_inc = false;
++  unsigned before = 0;	/* This many of REFS are in front of ADD.  */
++  auto_vec<m68k_split_ref> refs;
++  FOR_BB_INSNS (bb, insn)
++    {
++      if (!NONDEBUG_INSN_P (insn))
++	continue;
++      if (CALL_P (insn) || asm_noperands (PATTERN (insn)) >= 0)
++	return false;
++      if (find_regno_note (insn, REG_INC, x))
++	{
++	  /* One of them has the (a0)+ already.  */
++	  rtx set = single_set (insn);
++	  if (add || !set || !NONJUMP_INSN_P (insn))
++	    return false;
++	  unsigned uses = 0;
++	  subrtx_iterator::array_type array;
++	  FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++	    {
++	      if (REG_P (*iter) && REGNO (*iter) == x)
++		uses++;
++	      if (MEM_P (*iter) && GET_CODE (XEXP (*iter, 0)) == POST_INC
++		  && REGNO (XEXP (XEXP (*iter, 0), 0)) == x)
++		step = GET_MODE_SIZE (GET_MODE (*iter));
++	    }
++	  if (uses != 1 || step == 0)
++	    return false;
++	  add = insn;
++	  has_inc = true;
++	  before = refs.length ();
++	  continue;
++	}
++      if (reg_set_p (reg, insn))
++	{
++	  rtx set = single_set (insn);
++	  if (add || !set || !NONJUMP_INSN_P (insn)
++	      || !rtx_equal_p (SET_DEST (set), reg)
++	      || GET_CODE (SET_SRC (set)) != PLUS
++	      || !rtx_equal_p (XEXP (SET_SRC (set), 0), reg)
++	      || !CONST_INT_P (XEXP (SET_SRC (set), 1)))
++	    return false;
++	  add = insn;
++	  step = INTVAL (XEXP (SET_SRC (set), 1));
++	  continue;
++	}
++      if (!m68k_mentions_p (reg, PATTERN (insn)))
++	continue;
++      unsigned uses = 0, found = 0;
++      subrtx_ptr_iterator::array_type array;
++      FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (insn), NONCONST)
++	{
++	  rtx *loc = *iter, y = *loc;
++	  if (REG_P (y) && REGNO (y) <= x && END_REGNO (y) > x)
++	    uses++;
++	  if (!MEM_P (y))
++	    continue;
++	  rtx addr = XEXP (y, 0);
++	  HOST_WIDE_INT offset = 0;
++	  if (GET_CODE (addr) == PLUS && CONST_INT_P (XEXP (addr, 1)))
++	    {
++	      offset = INTVAL (XEXP (addr, 1));
++	      addr = XEXP (addr, 0);
++	    }
++	  int other = -1;
++	  if (GET_CODE (addr) == PLUS && REG_P (XEXP (addr, 0))
++	      && REG_P (XEXP (addr, 1)) && GET_MODE (XEXP (addr, 0)) == SImode
++	      && GET_MODE (XEXP (addr, 1)) == SImode)
++	    {
++	      unsigned r0 = REGNO (XEXP (addr, 0)), r1 = REGNO (XEXP (addr, 1));
++	      if (r0 == r1 || (r0 != x && r1 != x))
++		continue;
++	      other = r0 == x ? r1 : r0;
++	    }
++	  else if (!REG_P (addr) || REGNO (addr) != x)
++	    continue;
++	  found++;
++	  refs.safe_push ({ insn, loc, other, offset });
++	}
++      if (uses != found)
++	other_use = true;
++    }
++  if (!add || refs.is_empty ())
++    return false;
++
++  auto_vec<int> others;
++  unsigned plain = 0;
++  for (m68k_split_ref &ref : refs)
++    if (ref.other < 0)
++      plain++;
++    else
++      {
++	if (!others.contains (ref.other))
++	  others.safe_push (ref.other);
++	FOR_BB_INSNS (bb, insn)
++	  if (NONDEBUG_INSN_P (insn)
++	      && reg_set_p (gen_rtx_REG (Pmode, ref.other), insn))
++	    return false;
++      }
++
++  /* How often the addition is free.  */
++  auto fits = [&] (int other, HOST_WIDE_INT offset, bool any)
++    {
++      rtx_insn *one = NULL;
++      for (m68k_split_ref &ref : refs)
++	if (ref.other == other && (any || ref.offset == offset))
++	  {
++	    if (step != GET_MODE_SIZE (GET_MODE (*ref.loc))
++		|| (one && one != ref.insn))
++	      return false;
++	    one = ref.insn;
++	  }
++      return one != NULL;
++    };
++
++  const bool index = x < 8;
++  HOST_WIDE_INT second = 0;
++  if (index)
++    {
++      if (other_use || live_after || plain)
++	return false;
++      int cost = -8 - 6 * (int) refs.length ();
++      for (int other : others)
++	cost += fits (other, 0, true) ? 0 : 8;
++      if (cost >= 0)
++	return false;
++    }
++  else if (!others.is_empty ())
++    {
++      for (int other : others)
++	if (!fits (other, 0, true))
++	  return false;
++    }
++  else
++    {
++      /* Two places.  */
++      const HOST_WIDE_INT first = refs[0].offset;
++      second = first;
++      for (m68k_split_ref &ref : refs)
++	if (ref.offset != first)
++	  {
++	    if (second != first && ref.offset != second)
++	      return false;
++	    second = ref.offset;
++	  }
++      if (has_inc ? second != first
++	  : (second == first || abs_hwi (second - first) == step
++	     || !fits (-1, first, false)))
++	return false;
++      if (!fits (-1, second, false))
++	return false;
++      /* The place that has the (a0)+.  */
++      if (has_inc && second == (before ? 0 : -step))
++	return false;
++      others.safe_push (-1);
++    }
++
++  /* Registers.  */
++  HARD_REG_SET busy;
++  CLEAR_HARD_REG_SET (busy);
++  for (unsigned i = 0; i < SP_REG; i++)
++    if (REGNO_REG_SET_P (df_get_live_in (bb), i)
++	|| REGNO_REG_SET_P (df_get_live_out (bb), i))
++      SET_HARD_REG_BIT (busy, i);
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn))
++      {
++	df_ref ref;
++	FOR_EACH_INSN_DEF (ref, insn)
++	  SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++	FOR_EACH_INSN_USE (ref, insn)
++	  SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++      }
++  auto_vec<unsigned> to;
++  for (int other : others)
++    {
++      int found = -1;
++      /* The address register itself, when that is only used here.  */
++      if (other >= A0_REG && other < SP_REG && !fixed_regs[other]
++	  && !global_regs[other]
++	  && !(frame_pointer_needed && other == HARD_FRAME_POINTER_REGNUM))
++	{
++	  bool only = true;
++	  FOR_EACH_EDGE (e, ei, bb->succs)
++	    if (e->dest != bb
++		&& REGNO_REG_SET_P (df_get_live_in (e->dest), other))
++	      only = false;
++	  FOR_BB_INSNS (bb, insn)
++	    if (only && NONDEBUG_INSN_P (insn))
++	      {
++		unsigned uses = 0, here = 0;
++		subrtx_iterator::array_type array;
++		FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++		  if (REG_P (*iter) && (int) REGNO (*iter) == other)
++		    uses++;
++		for (m68k_split_ref &ref : refs)
++		  if (ref.insn == insn && ref.other == other)
++		    here++;
++		if (uses != here)
++		  only = false;
++	      }
++	  if (only)
++	    found = other;
++	}
++      for (unsigned i = A0_REG; i < SP_REG && found < 0; i++)
++	if (!TEST_HARD_REG_BIT (busy, i) && m68k_usable_reg_p (i))
++	  found = i;
++      if (found < 0)
++	return false;
++      SET_HARD_REG_BIT (busy, found);
++      to.safe_push (found);
++    }
++
++  /* Where the addition can be free, do it right after the use, and let the
++     register start with the address of that.  */
++  auto_vec<HOST_WIDE_INT> starts;
++  auto_vec<rtx_insn *> places;
++  for (unsigned i = 0; i < others.length (); i++)
++    {
++      HOST_WIDE_INT start = 0;
++      rtx_insn *place = NULL;
++      bool same = fits (others[i], second, others[i] >= 0);
++      for (m68k_split_ref &ref : refs)
++	if (ref.other == others[i] && (ref.other >= 0 || ref.offset == second))
++	  {
++	    if (place && ref.offset != start)
++	      same = false;
++	    start = ref.offset;
++	    place = ref.insn;
++	  }
++      if (same)
++	{
++	  /* The value of the register at that place.  */
++	  for (insn = NEXT_INSN (add); insn != NEXT_INSN (BB_END (bb));
++	       insn = NEXT_INSN (insn))
++	    if (insn == place)
++	      start += step;
++	}
++      else
++	{
++	  start = 0;
++	  place = add;
++	}
++      starts.safe_push (start);
++      places.safe_push (place);
++    }
++
++  for (m68k_split_ref &ref : refs)
++    for (unsigned i = 0; i < others.length (); i++)
++      if (ref.other == others[i] && (ref.other >= 0 || ref.offset == second))
++	{
++	  rtx addr = plus_constant (Pmode, gen_rtx_REG (Pmode, to[i]),
++				    places[i] == add ? ref.offset : 0);
++	  validate_change (ref.insn, ref.loc,
++			   replace_equiv_address_nv (*ref.loc, addr), true);
++	}
++  if (!apply_change_group ())
++    return false;
++
++  start_sequence ();
++  for (unsigned i = 0; i < others.length (); i++)
++    {
++      rtx pointer = gen_rtx_REG (Pmode, to[i]);
++      if (others[i] < 0)
++	{
++	  emit_move_insn (pointer, reg);
++	}
++      else if ((int) to[i] == others[i])
++	emit_insn (gen_addsi3 (pointer, pointer, reg));
++      else
++	{
++	  rtx other = gen_rtx_REG (Pmode, others[i]);
++	  /* Two data registers cannot be the address.  */
++	  emit_move_insn (pointer, other);
++	  emit_insn (gen_addsi3 (pointer, pointer, reg));
++	}
++      if (starts[i] != 0)
++	emit_insn (gen_addsi3 (pointer, pointer, GEN_INT (starts[i])));
++      emit_insn_after (gen_addsi3 (pointer, pointer, GEN_INT (step)),
++		       places[i]);
++    }
++  rtx_insn *seq = end_sequence ();
++  insert_insn_on_edge (seq, entry);
++  if (index)
++    delete_insn (add);
++  for (m68k_split_ref &ref : refs)
++    df_insn_rescan (ref.insn);
++  if (dump_file)
++    fprintf (dump_file, "bb %d: own pointers instead of register %d\n",
++	     bb->index, x);
++  return true;
++}
++
++/* About the number of bytes of the instruction with PATTERN.  There is no
++   length attribute.  */
++
++static int
++m68k_pattern_bytes (const_rtx pattern)
++{
++  int bytes = 2;
++  subrtx_iterator::array_type array;
++  if (GET_CODE (pattern) != SET)
++    return 8;
++  const_rtx dest = SET_DEST (pattern), src = SET_SRC (pattern);
++  if (GET_CODE (dest) == STRICT_LOW_PART)
++    dest = XEXP (dest, 0);
++  const int word = GET_MODE_SIZE (GET_MODE (dest)) == 4 ? 4 : 2;
++  auto constant = [&] (const_rtx x)
++    {
++      if (!CONST_INT_P (x))
++	return CONSTANT_P (x) ? 4 : 0;
++      return word;
++    };
++  if (REG_P (dest) && CONST_INT_P (src) && word == 4
++      && IN_RANGE (INTVAL (src), -128, 127))
++    return 2;
++  bytes += constant (src);
++  if (BINARY_P (src))
++    {
++      const_rtx b = XEXP (src, 1);
++      const rtx_code code = GET_CODE (src);
++      if (code == ASHIFT || code == ASHIFTRT || code == LSHIFTRT
++	  || code == ROTATE || code == ROTATERT)
++	bytes += CONST_INT_P (b) && INTVAL (b) > 8 ? 2 : 0;
++      else if (!((code == PLUS || code == MINUS) && CONST_INT_P (b)
++		 && IN_RANGE (INTVAL (b), -8, 8)))
++	bytes += constant (b);
++    }
++  rtx first = NULL_RTX;
++  FOR_EACH_SUBRTX (iter, array, pattern, NONCONST)
++    if (MEM_P (*iter))
++      {
++	/* An operation in memory has the address twice.  */
++	if (first && rtx_equal_p (first, *iter))
++	  continue;
++	first = const_cast<rtx> (*iter);
++	const_rtx addr = XEXP (*iter, 0);
++	if (CONSTANT_P (addr))
++	  bytes += 4;
++	else if (GET_CODE (addr) == PLUS)
++	  bytes += 2;
++      }
++  return bytes;
++}
++
++/* Copy the code of BB, a small loop that runs a constant number of times, in
++   front of its dbra.  dbra takes 10 cycles, move.l d0,(a0)+ only 12.  This is
++   done here because now everything in the loop is as short as it gets, and the
++   copies use (a0)+ too.  The unroller of GCC runs before that is known, and
++   makes addresses with an offset.  */
++
++static bool
++m68k_unroll (basic_block bb)
++{
++  edge back = find_edge (bb, bb), entry = NULL, e;
++  edge_iterator ei;
++  if (!back || EDGE_COUNT (bb->preds) != 2 || !optimize_bb_for_speed_p (bb))
++    return false;
++  FOR_EACH_EDGE (e, ei, bb->preds)
++    if (e != back)
++      entry = e;
++  basic_block before = entry->src;
++  if (before == ENTRY_BLOCK_PTR_FOR_FN (cfun)
++      || (entry->flags & (EDGE_COMPLEX | EDGE_CROSSING)))
++    return false;
++
++  /* The dbra.  */
++  rtx_insn *jump = BB_END (bb);
++  if (!JUMP_P (jump) || GET_CODE (PATTERN (jump)) != PARALLEL)
++    return false;
++  rtx set = pc_set (jump);
++  rtx dec = XVECEXP (PATTERN (jump), 0, 1);
++  if (!set || GET_CODE (dec) != SET || !REG_P (SET_DEST (dec))
++      || !DATA_REGNO_P (REGNO (SET_DEST (dec)))
++      || GET_CODE (SET_SRC (dec)) != PLUS
++      || !rtx_equal_p (XEXP (SET_SRC (dec), 0), SET_DEST (dec))
++      || XEXP (SET_SRC (dec), 1) != constm1_rtx
++      || GET_CODE (SET_SRC (set)) != IF_THEN_ELSE)
++    return false;
++  rtx test = XEXP (SET_SRC (set), 0);
++  if (GET_CODE (test) != NE || !rtx_equal_p (XEXP (test, 0), SET_DEST (dec))
++      || XEXP (test, 1) != const0_rtx
++      || GET_CODE (XEXP (SET_SRC (set), 1)) != LABEL_REF)
++    return false;
++  rtx counter = SET_DEST (dec);
++
++  /* The code.  */
++  auto_vec<rtx_insn *> insns;
++  rtx_insn *insn;
++  int size = 0;
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn) && insn != jump)
++      {
++	if (!NONJUMP_INSN_P (insn) || recog_memoized (insn) < 0
++	    || GET_CODE (PATTERN (insn)) == USE
++	    || GET_CODE (PATTERN (insn)) == CLOBBER
++	    || reg_overlap_mentioned_p (counter, PATTERN (insn)))
++	  return false;
++	size += m68k_pattern_bytes (PATTERN (insn));
++	insns.safe_push (insn);
++      }
++  const int most = optimize >= 3 ? 128 : 64;
++  if (insns.is_empty () || size > 32)
++    return false;
++
++  /* The count.  */
++  rtx_insn *init = NULL;
++  FOR_BB_INSNS_REVERSE (before, insn)
++    if (NONDEBUG_INSN_P (insn))
++      {
++	if (reg_set_p (counter, insn))
++	  {
++	    init = insn;
++	    break;
++	  }
++	if (reg_overlap_mentioned_p (counter, PATTERN (insn)))
++	  return false;
++      }
++  if (!init || !NONJUMP_INSN_P (init) || !(set = single_set (init))
++      || !REG_P (SET_DEST (set)) || REGNO (SET_DEST (set)) != REGNO (counter)
++      || GET_MODE (SET_DEST (set)) != GET_MODE (counter)
++      || !CONST_INT_P (SET_SRC (set)))
++    return false;
++  HOST_WIDE_INT count = INTVAL (SET_SRC (set));
++  if (GET_MODE (counter) == HImode)
++    count &= 0xffff;
++  if (!IN_RANGE (count, 3, 65535))
++    return false;
++  count++;
++
++  /* What is left over goes in front of the loop.  Not in a block that ends
++     with a condition.  */
++  bool peel = single_succ_p (before);
++  int times = 0, best = 0, copies = 0;
++  for (int n = 2; n <= 8; n++)
++    {
++      int rest = count % n;
++      if (count / n < 2 || size * (n + rest) > most || (rest && !peel))
++	continue;
++      int gain = count - count / n;
++      /* 10 cycles each.  That has to be worth the bytes.  */
++      if ((gain > best || (gain == best && n + rest < copies))
++	  && gain * 10 >= 4 * size * (n + rest - 1))
++	{
++	  best = gain;
++	  copies = n + rest;
++	  times = n;
++	}
++    }
++  if (!times)
++    return false;
++
++  rtx value = gen_int_mode (count / times - 1, GET_MODE (counter));
++  if (!validate_change (init, &SET_SRC (set), value, false))
++    return false;
++  remove_reg_equal_equiv_notes (init);
++  auto copy = [&] (rtx_insn *place, bool after)
++    {
++      for (rtx_insn *i : insns)
++	{
++	  rtx pattern = copy_insn (PATTERN (i));
++	  rtx_insn *n = (after ? emit_insn_after_setloc (pattern, place,
++							 INSN_LOCATION (i))
++			 : emit_insn_before_setloc (pattern, place,
++						    INSN_LOCATION (i)));
++	  for (rtx note = REG_NOTES (i); note; note = XEXP (note, 1))
++	    if (REG_NOTE_KIND (note) == REG_INC)
++	      add_reg_note (n, REG_INC, XEXP (note, 0));
++	  INSN_CODE (n) = INSN_CODE (i);
++	  if (after)
++	    place = n;
++	}
++      return place;
++    };
++  for (int i = 1; i < times; i++)
++    copy (jump, false);
++  rtx_insn *end = BB_END (before);
++  for (int i = count % times; i > 0; i--)
++    if (JUMP_P (end))
++      copy (end, false);
++    else
++      end = copy (end, true);
++  df_set_bb_dirty (bb);
++  df_set_bb_dirty (before);
++  return true;
++}
++
 +unsigned int
 +pass_m68k_autoinc::execute (function *)
 +{
 +  basic_block bb;
++  bool changed = false;
 +
 +  df_analyze ();
++  FOR_EACH_BB_FN (bb, cfun)
++    {
++      rtx_insn *insn, *prev;
++      FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++	if (NONDEBUG_INSN_P (insn) && !insn->deleted ()
++	    && m68k_change_in_place (insn))
++	  changed = true;
++    }
++  if (changed)
++    df_analyze ();
++
++  /* One at a time, the next one needs to know which registers are in use.  */
++  FOR_EACH_BB_FN (bb, cfun)
++    if (find_edge (bb, bb) && EDGE_COUNT (bb->preds) == 2
++	&& optimize_bb_for_speed_p (bb))
++      {
++	bool complex = false;
++	edge e;
++	edge_iterator ei;
++	FOR_EACH_EDGE (e, ei, bb->preds)
++	  if ((e->flags & EDGE_COMPLEX)
++	      || e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun))
++	    complex = true;
++	for (unsigned x = 0; !complex && x < SP_REG; x++)
++	  if (!fixed_regs[x] && !global_regs[x]
++	      && !(frame_pointer_needed && x == HARD_FRAME_POINTER_REGNUM)
++	      && m68k_split_pointers (bb, x))
++	    {
++	      commit_edge_insertions ();
++	      df_analyze ();
++	    }
++      }
 +  FOR_EACH_BB_FN (bb, cfun)
 +    for (unsigned regno = A0_REG; regno < SP_REG; regno++)
 +      if (!fixed_regs[regno]
 +	  && !(frame_pointer_needed && regno == HARD_FRAME_POINTER_REGNUM))
 +	do_block (bb, regno);
++  FOR_EACH_BB_FN (bb, cfun)
++    {
++      rtx_insn *insn, *prev;
++      FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++	if (NONDEBUG_INSN_P (insn) && !insn->deleted ()
++	    && !m68k_change_in_place (insn))
++	  m68k_move_memory (insn);
++    }
++  if (optimize > 1)
++    FOR_EACH_BB_FN (bb, cfun)
++      m68k_unroll (bb);
 +  return 0;
 +}
 +
@@ -3646,6 +4615,10 @@ Interrupt handlers only use scratch registers that they saved.
 -/* On the m68k, this is a single integer, which is a number of bytes
 -   of arguments scanned so far.  */
 -#define CUMULATIVE_ARGS int
+-
+-/* On the m68k, the offset starts at 0.  */
+-#define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, INDIRECT, N_NAMED_ARGS) \
+- ((CUM) = 0)
 +#ifndef USED_FOR_TARGET
 +/* The arguments scanned so far.  */
 +struct m68k_args
@@ -3657,15 +4630,23 @@ Interrupt handlers only use scratch registers that they saved.
 +};
 +#endif
 +#define CUMULATIVE_ARGS struct m68k_args
- 
--/* On the m68k, the offset starts at 0.  */
--#define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, INDIRECT, N_NAMED_ARGS) \
-- ((CUM) = 0)
++
 +#define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, FNDECL, N_NAMED_ARGS) \
 +  m68k_init_cumulative_args (&(CUM), (FNTYPE), (FNDECL))
  
  #define FUNCTION_PROFILER(FILE, LABELNO)  \
    asm_fprintf (FILE, "\tlea %LLP%d,%Ra0\n\tjsr mcount\n", (LABELNO))
+@@ -660,6 +673,10 @@
+ 
+ #define DEFAULT_SIGNED_CHAR 1
+ #define MOVE_MAX 4
++
++/* Two divu.w give the quotient and the remainder of 32 bits.  */
++#define DIVMOD_BY_CONSTANT(MODE) \
++  ((MODE) == SImode && TUNE_68000_10 && !TARGET_COLDFIRE && !optimize_size)
+ #define SLOW_BYTE_ACCESS 0
+ 
+ /* The 68020 BFFFO and ColdFire FF1 instructions return 32 for zero. */
 --- a/gcc/config/m68k/m68k.md
 +++ b/gcc/config/m68k/m68k.md
 @@ -116,6 +116,10 @@
@@ -3750,7 +4731,49 @@ Interrupt handlers only use scratch registers that they saved.
  (define_insn "divmodhi4"
    [(set (match_operand:HI 0 "register_operand" "=d")
  	(div:HI (match_operand:HI 1 "general_operand" "0")
-@@ -5890,7 +5925,40 @@
+@@ -4902,6 +4937,20 @@
+    (set_attr "opy" "2")
+    (set_attr "flags_valid" "noov")])
+ 
++;; The sign.  With the count in a register this takes 40 cycles.
++(define_insn "ashrhi_15"
++  [(set (match_operand:HI 0 "register_operand" "=d")
++	(ashiftrt:HI (match_operand:HI 1 "register_operand" "0")
++		     (const_int 15)))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE"
++  "add%.w %0,%0\;subx%.w %0,%0")
++
++(define_insn "*ashrhi_15_low"
++  [(set (strict_low_part (match_operand:HI 0 "register_operand" "+d"))
++	(ashiftrt:HI (match_dup 0) (const_int 15)))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE"
++  "add%.w %0,%0\;subx%.w %0,%0")
++
+ (define_insn "ashrhi3"
+   [(set (match_operand:HI 0 "register_operand" "=d")
+ 	(ashiftrt:HI (match_operand:HI 1 "register_operand" "0")
+@@ -5204,6 +5253,20 @@
+    (set_attr "opy" "2")
+    (set_attr "flags_valid" "yes")])
+ 
++;; The sign.  With the count in a register this takes 40 cycles.
++(define_insn "lshrhi_15"
++  [(set (match_operand:HI 0 "register_operand" "=d")
++	(lshiftrt:HI (match_operand:HI 1 "register_operand" "0")
++		     (const_int 15)))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE"
++  "add%.w %0,%0\;subx%.w %0,%0\;neg%.w %0")
++
++(define_insn "*lshrhi_15_low"
++  [(set (strict_low_part (match_operand:HI 0 "register_operand" "+d"))
++	(lshiftrt:HI (match_dup 0) (const_int 15)))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE"
++  "add%.w %0,%0\;subx%.w %0,%0\;neg%.w %0")
++
+ (define_insn "lshrhi3"
+   [(set (match_operand:HI 0 "register_operand" "=d")
+ 	(lshiftrt:HI (match_operand:HI 1 "register_operand" "0")
+@@ -5890,7 +5953,40 @@
      return "dbra %0,%l1\;clr%.w %0\;subq%.l #1,%0\;jcc %l1";
    if (GET_CODE (operands[0]) == MEM)
      return "subq%.l #1,%0\;jcc %l1";
@@ -3792,7 +4815,7 @@ Interrupt handlers only use scratch registers that they saved.
  })
  
  ;; Two dbra patterns that use REG_NOTES info generated by strength_reduce.
-@@ -5946,7 +6014,7 @@
+@@ -5946,7 +6042,7 @@
      return "dbra %0,%l1\;clr%.w %0\;subq%.l #1,%0\;jcc %l1";
    if (GET_CODE (operands[0]) == MEM)
      return "subq%.l #1,%0\;jcc %l1";
@@ -3801,7 +4824,7 @@ Interrupt handlers only use scratch registers that they saved.
  })
  
  (define_expand "sibcall"
-@@ -6870,3 +6938,628 @@
+@@ -6870,3 +6966,631 @@
     (set (pc) (if_then_else (match_op_dup 1 [(subreg:HI (match_dup 0) 2) (const_int 0)])
  			   (match_dup 2) (match_dup 3)))]
    "")
@@ -3901,6 +4924,7 @@ Interrupt handlers only use scratch registers that they saved.
 +      || CONST_INT_P (operands[3]))
 +    FAIL;
 +  emit_insn (gen_store_bytes (adjust_address (operands[0], SImode, 0),
++			      NULL_RTX /* the scratch */,
 +			      force_reg (SImode, operands[3])));
 +  DONE;
 +})
@@ -3922,9 +4946,11 @@ Interrupt handlers only use scratch registers that they saved.
 +  return "";
 +})
 +
++;; Operand 2 changes before the last address is used, so it cannot be in there.
 +(define_insn "store_bytes"
 +  [(set (match_operand:SI 0 "memory_operand" "=o>")
-+	(unspec:SI [(match_operand:SI 1 "register_operand" "d")] UNSPEC_BYTES))]
++	(unspec:SI [(match_operand:SI 2 "register_operand" "1")] UNSPEC_BYTES))
++   (clobber (match_scratch:SI 1 "=&d"))]
 +  "TUNE_68000_10 && STRICT_ALIGNMENT"
 +{
 +  rtx ops[5] = { operands[1] };

@@ -23,9 +23,14 @@ def e(v, d):
     if c == 10: return f"({a} {R.choice(['*', '/ 10 +', '% 10 +', '/ 7 +', '* 40 +'])} {b})" if R.random() < .6 else f"({a} ? {b} : {e(v, d-1)})"
     k = R.choice(["", "+1", "+2"]); i = f"({a} & 31)"
     return R.choice([f"(ab[{i}] << 8 | ab[{i}+1])", f"(ab[{i}+1] << 8 | ab[{i}])", f"(~{a})", f"(-{a})"])
+def pair(a):  # quotient and remainder of the same number
+    t = R.choice(["u32", "s32", "u16", "s16", "u8"]); k = R.choice([3, 5, 7, 10, 10, 60, 100, 1000, 40000, 65535, 65537]) if t[1:] == "32" else R.choice([3, 5, 7, 10, 10, 60, 100])
+    k = f"{k}" + ("u" if t[0] == "u" else ""); return R.choice([f"((({t}){a} / {k}) * 3 ^ (({t}){a} % {k}))", f"(({t}){a} % {k})", f"(({t}){a} / {k})"])
+def mask(a): return R.choice([f"(ab[{a} & 63] {R.choice('&|')} {R.choice([1, 3, 7, 15, 63, 127, 248])})", f"(aw[{a} & 63] {R.choice('&|')} {R.choice([3, 15, 127, 0xfff0])})", f"(u16)(al[{a} & 63] >> 16)", f"(s16)((s32)al[{a} & 63] >> 16)"])
 plain = e
 def e(v, d):  # what Z80 code in C does: bytes that make words, and address ranges
     if d < 1 or R.random() > .2: return plain(v, d)
+    if R.random() < .3: return R.choice([pair, mask])(plain(v, d-1))
     a, b = plain(v, d-1), plain(v, d-1); lo = R.choice([1, 32, 255, 256, 4096, 16384, 16416, 32768, 49152, 65000, 65535, 65536]); n = R.choice([1, 2, 63, 256, 4096, 65536 - lo, 65537 - lo, 65535])
     return R.choice([f"((u32)(u16){a} - {lo}u {R.choice(['<', '<=', '>', '>='])} {max(n, 0)}u)", f"((u32)((u8){a} << 8 | (u8){b}) - {lo}u {R.choice(['<', '>='])} {max(n, 0)}u)",
         f"((struct U *)(ab + ({a} & 63)))->v", f"((u32)(ab + ({a} & 63)) - (u32)ab)", f"*(ab + (u8)(((u16){a} & 255) | {R.choice([0x100, 0x4100])}) % 64)",
@@ -41,6 +46,12 @@ def lv(v): return R.choice([R.choice(v)] * 3 + [f"((struct U *)(ab + ({e(v,1)} &
 def s(v, d, ind, loops):
     p = "  " * ind; c = R.randrange(10)
     if H and R.random() < .25: print(f"{p}{{ {R.choice(T)} t = {call(v, 2)}; {R.choice(v)} {R.choice(['=', '+=', '^='])} t; }}"); return
+    if R.random() < .08:  # a small loop that runs a constant number of times
+        a, b = R.choice(["ab", "aw", "al"]), R.choice(["ab", "aw", "al"]); n = R.choice([4, 5, 8, 9, 12, 17, 20, 24, 31, 32, 60, 63]); o = R.randrange(0, 65 - n); t = {"ab": "u8", "aw": "u16", "al": "u32"}
+        print(f"{p}{{ {t[a]} *to = {a} + {o}; {t[b]} *from = {b}{R.choice(['', f' + {64 - n}'])}; {R.choice(T)} x = {R.choice(v)}; for (int n = 0; n < {n}; n++) {R.choice(['*to++ = x;', '*to++ = *from++;', '*to++ ^= x;', '*to++ += *from++;', '{ *to++ = *from++ & x; }', '{ x += *from++; }', '{ x = x * 2 ^ *from++; *to++ = x; }', '{ to[n] = 0; }', '{ *to++ = *from++; x++; }'])} {R.choice(v)} += x; }}"); return
+    if R.random() < .06:  # an index that is also the value, or is needed again afterwards
+        a = R.choice(["((struct U *)(ab + i))->v", "((struct U *)(ab + i))->v", "ab[i]", "aw[i]", "al[i]", "st[i & 15].c"]); b = R.choice(["ab[i]", "aw[i]", "al[i]", "((struct U *)(ab + i))->v", "i"])
+        print(f"{p}{{ {R.choice(['u32', 'u16', 's32', 'u8'])} i = {e(v, 1)} & 63; {R.choice([f'{a} = i;', f'{a} = {b};', f'i = {b} & 63; {a} = i;', f'{a} = i << 8 | (i & 255);', f'{a} += i;'])} {R.choice(v)} {R.choice(['=', '^='])} {R.choice(['i', b])}; }}"); return
     if c < 6 or d == 0: print(f"{p}{lv(v)} {R.choice(['=', '=', '+=', '-=', '^=', '|=', '&='])} {e(v, 2)};"); return
     if c < 8:
         print(f"{p}if ({e(v, 2)}) {{"); [s(v, d-1, ind+1, loops) for _ in range(R.randint(1, 3))]

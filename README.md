@@ -15,6 +15,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 04 | The optimizations for the 68000 |
 | 05 | Bug in GCC: a byte load became a 32 bit load, also at odd addresses |
 | 06 | Bug in GCC: a register in an address was used before it was loaded |
+| 07 | One division for `n / 10` and `n % 10` together |
 
 ## Arguments in registers
 
@@ -45,6 +46,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
 | `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler |
+| `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 
 To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.

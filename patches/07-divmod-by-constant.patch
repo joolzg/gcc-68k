@@ -1,0 +1,38 @@
+Get the quotient and the remainder of a constant from one division.
+
+GCC does not use the divmod pattern for a constant, because most processors
+multiply for that.  The 68000 has no 32 bit multiplication, two divu.w give both
+results.  A target can define DIVMOD_BY_CONSTANT to get this, m68k.h does so in
+patch 04.
+
+--- a/gcc/tree-ssa-math-opts.cc
++++ b/gcc/tree-ssa-math-opts.cc
+@@ -5846,7 +5846,12 @@
+       if (integer_pow2p (op2))
+ 	return false;
+ 
+-      if (element_precision (type) <= HOST_BITS_PER_WIDE_INT
++#ifndef DIVMOD_BY_CONSTANT
++#define DIVMOD_BY_CONSTANT(MODE) false
++#endif
++      /* Some targets get both results of a constant from one division.  */
++      if (!DIVMOD_BY_CONSTANT (mode)
++	  && element_precision (type) <= HOST_BITS_PER_WIDE_INT
+ 	  && element_precision (type) <= BITS_PER_WORD)
+ 	return false;
+ 
+--- a/gcc/internal-fn.cc
++++ b/gcc/internal-fn.cc
+@@ -3944,7 +3944,11 @@
+   rtx quotient = NULL_RTX, remainder = NULL_RTX;
+   rtx_insn *insns = NULL;
+ 
+-  if (TREE_CODE (arg1) == INTEGER_CST)
++#ifndef DIVMOD_BY_CONSTANT
++#define DIVMOD_BY_CONSTANT(MODE) false
++#endif
++  /* The optab is the best for these, see divmod_candidate_p.  */
++  if (TREE_CODE (arg1) == INTEGER_CST && !DIVMOD_BY_CONSTANT (mode))
+     {
+       /* For DIVMOD by integral constants, there could be efficient code
+ 	 expanded inline e.g. using shifts and plus/minus.  Try to expand
