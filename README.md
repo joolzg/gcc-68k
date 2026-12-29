@@ -21,7 +21,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 10 | Fast CRC loops, fewer registers for long sums. Fixes a compiler crash that our inline division could cause |
 | 11 | Clears a register once before a loop, removes masks and copies that do nothing, faster `x >> 9` and tests of pointers |
 | 12 | Short branches for what is rarely taken, 8 cycles instead of 12 |
-| 13 | Bug fix: a 64 bit value `x << 32` was sometimes pushed from the wrong place on the stack |
+| 13 | Bug in GCC: a 64 bit value `x << 32` was sometimes pushed from the wrong place on the stack |
 | 14 | Functions that can return at once do so before they save registers |
 
 ## Arguments in registers
@@ -39,6 +39,8 @@ for calls through a pointer or to assembler code, use an attribute on the functi
 Mixing the two kinds is a compile error.
 
 ## Changing the compiler
+
+[HANDOVER.md](HANDOVER.md) has the state of the work, what is open, and the tests with real programs and games.
 
 Edit `src/gcc-16.2.0`, compile it with `bench/rebuild.sh`, and put the changes in `patches/` afterwards: `src/` is not in git.
 
