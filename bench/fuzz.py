@@ -22,6 +22,13 @@ def e(v, d):
     if c == 10: return f"({a} {R.choice(['*', '/ 10 +', '% 10 +', '/ 7 +', '* 40 +'])} {b})" if R.random() < .6 else f"({a} ? {b} : {e(v, d-1)})"
     k = R.choice(["", "+1", "+2"]); i = f"({a} & 31)"
     return R.choice([f"(ab[{i}] << 8 | ab[{i}+1])", f"(ab[{i}+1] << 8 | ab[{i}])", f"(~{a})", f"(-{a})"])
+plain = e
+def e(v, d):  # what Z80 code in C does: bytes that make words, and address ranges
+    if d < 1 or R.random() > .2: return plain(v, d)
+    a, b = plain(v, d-1), plain(v, d-1); lo = R.choice([1, 32, 255, 256, 4096, 16384, 16416, 32768, 49152, 65000, 65535, 65536]); n = R.choice([1, 2, 63, 256, 4096, 65536 - lo, 65537 - lo, 65535])
+    return R.choice([f"((u32)(u16){a} - {lo}u {R.choice(['<', '<=', '>', '>='])} {max(n, 0)}u)", f"((u32)((u8){a} << 8 | (u8){b}) - {lo}u {R.choice(['<', '>='])} {max(n, 0)}u)",
+        f"((u16){a} >> 8)", f"((u8)((u16){a} >> 8))", f"((u8)({a} >> 8) {R.choice(['==', '!=', '<'])} {R.choice([0, 1, 63, 64, 128, 255])})", f"(u16)(({a} & 255) | ((u8){b} << 8))", f"(u16)(({a} & 0xff00) | (u8){b})",
+        f"(u16)(((u16){a} & 255) | {R.choice([0x100, 0x4000, 0x8000, 0xff00])})", f"(u32)((u8){a} << 8 | (u8){b})", f"(u8)((u8){a} << 1 | (u8){b} >> 7)", f"(u8)((u8){a} >> 1 | (u8){b} << 7)", f"((u8){a} >> 7)", f"(u8)((u8){a} << 7)"])
 def tail(v, rt, regs):  # end with a call, through a pointer or not: a jump, the arguments must survive it
     h = [x for x in H if x[0] in RT and RT[x[0]] == (rt, regs)] or [x for x in H if RT[x[0]][0] == rt]
     if not h: return None

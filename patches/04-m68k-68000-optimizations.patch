@@ -8,7 +8,6 @@ Local functions have their arguments in d0, d1, a0 and a1 (-mno-local-regparm
 turns that off).  __attribute__((regparm)) does the same for any function.
 Interrupt handlers only use scratch registers that they saved.
 
-diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 --- a/gcc/config/m68k/m68k.cc
 +++ b/gcc/config/m68k/m68k.cc
 @@ -59,6 +59,11 @@
@@ -451,7 +450,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
  /* Likewise sibling calls.  */
  
  const char *
-@@ -7258,6 +7508,2539 @@
+@@ -7258,6 +7508,2663 @@
    return default_mode_for_floating_type (ti);
  }
  
@@ -634,8 +633,8 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +}
 +
 +/* Operations in 32 bits that can be done in 16, because the other bits are
-+   known to be zero.  For every data register this keeps which bits can be
-+   something else than zero.  */
++   known to be zero.  For every register this keeps which bits can be something
++   else than zero.  */
 +
 +class m68k_narrow
 +{
@@ -643,13 +642,16 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  bool run ();
 +
 +private:
++  /* The data and the address registers.  */
++  static const unsigned REGS = 16;
++
 +  struct state
 +  {
-+    unsigned HOST_WIDE_INT bits[8];
++    unsigned HOST_WIDE_INT bits[REGS];
 +  };
 +
 +  state m_now;
-+  machine_mode m_set_mode[8];	/* Of the last instruction that changed it.  */
++  machine_mode m_set_mode[REGS];	/* Of the last instruction that changed it.  */
 +
 +  static unsigned HOST_WIDE_INT ones (unsigned HOST_WIDE_INT x)
 +    { return x == 0 ? 0 : (HOST_WIDE_INT_1U << (floor_log2 (x) + 1)) - 1; }
@@ -657,6 +659,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  void update (rtx_insn *);
 +  bool change (rtx_insn *, rtx);
 +  bool change_jump (rtx_insn *);
++  bool change_range (rtx_insn *, unsigned HOST_WIDE_INT);
 +  bool change_clear (rtx_insn *, rtx);
 +  bool change_insn (rtx_insn *);
 +  static rtx low (rtx x)
@@ -679,7 +682,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      return INTVAL (x) & all;
 +
 +    case REG:
-+      return DATA_REG_P (x) ? m_now.bits[REGNO (x)] & all : all;
++      return REGNO (x) < REGS ? m_now.bits[REGNO (x)] & all : all;
 +
 +    case ZERO_EXTEND:
 +      return value (XEXP (x, 0), GET_MODE (XEXP (x, 0)));
@@ -738,9 +741,10 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +      const bool strict = GET_CODE (dest) == STRICT_LOW_PART;
 +      if (strict)
 +	dest = XEXP (dest, 0);
-+      if (REG_P (dest) && DATA_REG_P (dest)
-+	  && (GET_MODE (dest) == SImode || GET_MODE (dest) == HImode
-+	      || GET_MODE (dest) == QImode))
++      if (REG_P (dest) && REGNO (dest) < REGS
++	  && (GET_MODE (dest) == SImode
++	      || (DATA_REG_P (dest)
++		  && (GET_MODE (dest) == HImode || GET_MODE (dest) == QImode))))
 +	{
 +	  regno = REGNO (dest);
 +	  mode = GET_MODE (dest);
@@ -753,13 +757,13 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +
 +  df_ref ref;
 +  FOR_EACH_INSN_DEF (ref, insn)
-+    if (DF_REF_REGNO (ref) < 8)
++    if (DF_REF_REGNO (ref) < REGS)
 +      {
 +	m_now.bits[DF_REF_REGNO (ref)] = all;
 +	m_set_mode[DF_REF_REGNO (ref)] = VOIDmode;
 +      }
 +  if (CALL_P (insn))
-+    for (unsigned i = 0; i < 8; i++)
++    for (unsigned i = 0; i < REGS; i++)
 +      if (call_used_regs[i])
 +	{
 +	  m_now.bits[i] = all;
@@ -827,6 +831,74 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +							  new_cond,
 +							  XEXP (src, 1),
 +							  XEXP (src, 2))));
++}
++
++/* INSN is x -= start, with x at most MAX, 16 bits.  When only the jump after it
++   uses the result, for start <= x && x < end, then the borrow does not matter
++   as long as the result is too high in 16 bits as well.  */
++
++bool
++m68k_narrow::change_range (rtx_insn *insn, unsigned HOST_WIDE_INT max)
++{
++  rtx x = SET_DEST (PATTERN (insn));
++  const HOST_WIDE_INT add = INTVAL (XEXP (SET_SRC (PATTERN (insn)), 1));
++  rtx_insn *jump = next_nonnote_nondebug_insn (insn);
++
++  if (max > 0xffff || !IN_RANGE (add, -0xffff, -1)
++      || !jump || !JUMP_P (jump) || !any_condjump_p (jump)
++      || BLOCK_FOR_INSN (jump) != BLOCK_FOR_INSN (insn)
++      || GET_CODE (PATTERN (jump)) != SET
++      || REGNO_REG_SET_P (df_get_live_out (BLOCK_FOR_INSN (insn)), REGNO (x)))
++    return false;
++
++  rtx src = SET_SRC (pc_set (jump));
++  rtx cond = XEXP (src, 0);
++  if (!COMPARISON_P (cond) || !rtx_equal_p (XEXP (cond, 0), x)
++      || !CONST_INT_P (XEXP (cond, 1)) || INTVAL (XEXP (cond, 1)) < 0)
++    return false;
++
++  /* The lowest value after a borrow.  */
++  const HOST_WIDE_INT wrapped = 0x10000 + add;
++  const HOST_WIDE_INT limit = INTVAL (XEXP (cond, 1));
++  switch (GET_CODE (cond))
++    {
++    case GTU:
++    case LEU:
++      if (wrapped <= limit)
++	return false;
++      break;
++    case GEU:
++    case LTU:
++      if (wrapped < limit)
++	return false;
++      break;
++    default:
++      return false;
++    }
++  if (limit > 0xffff)
++    return false;
++
++  rtx reg = gen_rtx_REG (HImode, REGNO (x));
++  rtx new_cond = gen_rtx_fmt_ee (GET_CODE (cond), GET_MODE (cond), reg,
++				 gen_int_mode (limit, HImode));
++  rtx new_src = gen_rtx_IF_THEN_ELSE (GET_MODE (src), new_cond,
++				      XEXP (src, 1), XEXP (src, 2));
++  validate_change (jump, &PATTERN (jump),
++		   gen_rtx_SET (SET_DEST (pc_set (jump)), new_src), true);
++  validate_change (insn, &PATTERN (insn),
++		   gen_rtx_SET (low (x),
++				gen_rtx_PLUS (HImode, reg,
++					      gen_int_mode (add, HImode))),
++		   true);
++  if (!apply_change_group ())
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insns %d and %d check a range in 16 bits\n",
++	     INSN_UID (insn), INSN_UID (jump));
++  remove_reg_equal_equiv_notes (insn);
++  df_insn_rescan (insn);
++  df_insn_rescan (jump);
++  return true;
 +}
 +
 +/* X is cleared in INSN, normally before a part of it is loaded.  */
@@ -912,6 +984,10 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +    std::swap (a, b);
 +  if (!rtx_equal_p (a, x) || old > word)
 +    return false;
++
++  if (code == PLUS && CONST_INT_P (b) && rtx_equal_p (a, XEXP (src, 0))
++      && change_range (insn, old))
++    return true;
 +
 +  switch (code)
 +    {
@@ -999,7 +1075,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
 +	  state start = in[bb->index];
 +	  FOR_EACH_EDGE (e, ei, bb->preds)
-+	    for (int r = 0; r < 8; r++)
++	    for (unsigned r = 0; r < REGS; r++)
 +	      if (e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
 +		  || (e->flags & EDGE_COMPLEX))
 +		start.bits[r] = GET_MODE_MASK (SImode);
@@ -1333,6 +1409,23 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +    nothing |= (bits & UINTVAL (b)) == 0;
 +  if (same && (GET_CODE (src) == SIGN_EXTEND || GET_CODE (src) == ZERO_EXTEND))
 +    nothing |= (bits & ~GET_MODE_MASK (GET_MODE (a))) == 0;
++  /* A copy back to where it came from, all that is left of a zero_extend with
++     another register when the upper bits are not needed.  */
++  if (REG_P (src) && DATA_REG_P (src))
++    {
++      rtx_insn *prev = prev_nonnote_nondebug_insn (insn);
++      if (prev && NONJUMP_INSN_P (prev)
++	  && BLOCK_FOR_INSN (prev) == BLOCK_FOR_INSN (insn)
++	  && GET_CODE (PATTERN (prev)) == SET)
++	{
++	  rtx to = SET_DEST (PATTERN (prev)), from = SET_SRC (PATTERN (prev));
++	  if (GET_CODE (to) == STRICT_LOW_PART)
++	    to = XEXP (to, 0);
++	  nothing |= (REG_P (to) && REGNO (to) == REGNO (src)
++		      && REG_P (from) && REGNO (from) == REGNO (x)
++		      && (bits & ~GET_MODE_MASK (GET_MODE (to))) == 0);
++	}
++    }
 +  /* When all of X was set here, the rest of it was not needed, so what is in
 +     it now does not matter.  */
 +  if (nothing)
@@ -1348,6 +1441,36 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  if (strict)
 +    return ((now & ~part) == 0
 +	    && change (insn, gen_rtx_SET (x, src)));
++
++  /* Only the high byte of a word.  The byte is on the stack already.  */
++  if (TUNE_68000_10 && mode != QImode && (now & ~HOST_WIDE_INT_UC (0xff)) == 0)
++    {
++      rtx from = NULL_RTX;
++      if (GET_CODE (src) == ZERO_EXTEND
++	  && GET_CODE (XEXP (src, 0)) == UNSPEC
++	  && XINT (XEXP (src, 0), 1) == UNSPEC_HIGH_BYTE)
++	from = XVECEXP (XEXP (src, 0), 0, 0);
++      else if (same && GET_CODE (src) == LSHIFTRT && b == GEN_INT (8)
++	       && optimize_bb_for_speed_p (BLOCK_FOR_INSN (insn)))
++	{
++	  from = gen_rtx_REG (HImode, REGNO (x));
++	  /* This one does not need a copy.  */
++	  rtx_insn *prev = prev_nonnote_nondebug_insn (insn);
++	  rtx set = (prev && NONJUMP_INSN_P (prev)
++		     && BLOCK_FOR_INSN (prev) == BLOCK_FOR_INSN (insn)
++		     ? single_set (prev) : NULL_RTX);
++	  if (set && REG_P (SET_DEST (set)) && REGNO (SET_DEST (set)) == REGNO (x)
++	      && GET_MODE_SIZE (GET_MODE (SET_DEST (set))) >= 2
++	      && REG_P (SET_SRC (set)) && REGNO (SET_SRC (set)) < SP_REG)
++	    from = gen_rtx_REG (HImode, REGNO (SET_SRC (set)));
++	}
++      if (from
++	  && change (insn, gen_rtx_SET (gen_rtx_REG (QImode, REGNO (x)),
++					gen_rtx_SUBREG (QImode,
++							gen_rtx_LSHIFTRT (HImode, from, GEN_INT (8)),
++							1))))
++	return true;
++    }
 +
 +  if (mode != SImode || (now & ~word) != 0)
 +    return false;
@@ -3154,7 +3277,7 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
  ;; Two dbra patterns that use REG_NOTES info generated by strength_reduce.
  
  (define_insn "*dbge_hi"
-@@ -6870,3 +6937,274 @@
+@@ -6870,3 +6937,548 @@
     (set (pc) (if_then_else (match_op_dup 1 [(subreg:HI (match_dup 0) 2) (const_int 0)])
  			   (match_dup 2) (match_dup 3)))]
    "")
@@ -3194,6 +3317,24 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  "TUNE_68000_10 && STRICT_ALIGNMENT"
 +  "move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0")
 +
++(define_insn "*load_byte_pair_si"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(zero_extend:SI
++	  (unspec:HI [(match_operand:QI 1 "memory_operand" "m")
++		      (match_operand:QI 2 "memory_operand" "m")]
++		     UNSPEC_BYTE_PAIR)))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++  "moveq #0,%0\;move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0")
++
++(define_insn "*load_byte_pair_swapped_si"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(zero_extend:SI
++	  (bswap:HI (unspec:HI [(match_operand:QI 1 "memory_operand" "m")
++				(match_operand:QI 2 "memory_operand" "m")]
++			       UNSPEC_BYTE_PAIR))))]
++  "TUNE_68000_10 && STRICT_ALIGNMENT"
++  "moveq #0,%0\;move%.b %2,%-\;move%.w %+,%0\;move%.b %1,%0")
++
 +;; Little endian
 +(define_insn "*load_byte_pair_swapped"
 +  [(set (match_operand:HI 0 "register_operand" "=&d")
@@ -3229,19 +3370,266 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +  return "move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0";
 +})
 +
++;; The same with the low byte first.  The second alternative is for a word that
++;; only gets a new high byte: 24 cycles, and no other register.
++(define_insn "*iorhi_zextqi_ashl8"
++  [(set (match_operand:HI 0 "register_operand" "=&d,&d,?d")
++	(ior:HI (zero_extend:HI (match_operand:QI 2 "nonimmediate_operand" "dm,dm,d"))
++		(ashift:HI (match_operand:HI 1 "register_operand" "0,d,d")
++			   (const_int 8))))]
++  "TUNE_68000_10"
++{
++  operands[1] = gen_lowpart (QImode, operands[1]);
++  if (which_alternative < 2)
++    return "move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0";
++  operands[2] = gen_lowpart (HImode, operands[2]);
++  return "move%.w %2,%-\;move%.b %1,%@\;move%.w %+,%0";
++})
++
++(define_insn "*iorhi_and255_ashl8"
++  [(set (match_operand:HI 0 "register_operand" "=&d,&d,?d")
++	(ior:HI (and:HI (match_operand:HI 2 "register_operand" "d,d,d")
++			(const_int 255))
++		(ashift:HI (match_operand:HI 1 "register_operand" "0,d,d")
++			   (const_int 8))))]
++  "TUNE_68000_10"
++{
++  operands[1] = gen_lowpart (QImode, operands[1]);
++  if (which_alternative == 2)
++    return "move%.w %2,%-\;move%.b %1,%@\;move%.w %+,%0";
++  operands[2] = gen_lowpart (QImode, operands[2]);
++  return "move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0";
++})
++
++;; Two bytes in 32 bits
++(define_insn "*iorsi_ashl8_zextqi"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(ior:SI (ashift:SI (zero_extend:SI
++			    (match_operand:QI 1 "nonimmediate_operand" "dm"))
++			   (const_int 8))
++		(zero_extend:SI (match_operand:QI 2 "nonimmediate_operand" "dm"))))]
++  "TUNE_68000_10"
++  "moveq #0,%0\;move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0")
++
++(define_insn "*iorsi_zextqi_ashl8"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(ior:SI (zero_extend:SI (match_operand:QI 2 "nonimmediate_operand" "dm"))
++		(ashift:SI (zero_extend:SI
++			    (match_operand:QI 1 "nonimmediate_operand" "dm"))
++			   (const_int 8))))]
++  "TUNE_68000_10"
++  "moveq #0,%0\;move%.b %1,%-\;move%.w %+,%0\;move%.b %2,%0")
++
++;; The combine pass writes the first byte like this
++(define_insn_and_split "*iorsi_mem_field"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(ior:SI (and:SI (ashift:SI (subreg:SI (match_operand:QI 1 "memory_operand" "m") 0)
++				   (const_int 8))
++			(const_int 65280))
++		(zero_extend:SI (match_operand:QI 2 "nonimmediate_operand" "dm"))))]
++  "TUNE_68000_10 && can_create_pseudo_p ()"
++  "#"
++  "&& 1"
++  [(set (match_dup 0)
++	(ior:SI (ashift:SI (zero_extend:SI (match_dup 1)) (const_int 8))
++		(zero_extend:SI (match_dup 2))))])
++
++(define_insn_and_split "*iorsi_reg_field"
++  [(set (match_operand:SI 0 "register_operand" "=&d")
++	(ior:SI (and:SI (ashift:SI (match_operand:SI 1 "register_operand" "d")
++				   (const_int 8))
++			(const_int 65280))
++		(zero_extend:SI (match_operand:QI 2 "nonimmediate_operand" "dm"))))]
++  "TUNE_68000_10 && can_create_pseudo_p ()"
++  "#"
++  "&& 1"
++  [(set (match_dup 0)
++	(ior:SI (ashift:SI (zero_extend:SI (match_dup 1)) (const_int 8))
++		(zero_extend:SI (match_dup 2))))]
++{
++  operands[1] = gen_lowpart (QImode, force_reg (SImode, operands[1]));
++})
++
++;; A byte with a constant above it, 12 cycles instead of 16
++(define_insn "*iorhi_zextqi_const"
++  [(set (match_operand:HI 0 "register_operand" "=&d")
++	(ior:HI (zero_extend:HI (match_operand:QI 1 "nonimmediate_operand" "dm"))
++		(match_operand:HI 2 "const_int_operand" "n")))]
++  "TUNE_68000_10 && (INTVAL (operands[2]) & 255) == 0"
++  "move%.w %2,%0\;move%.b %1,%0")
++
++(define_insn "*iorhi_and255_const"
++  [(set (match_operand:HI 0 "register_operand" "=&d,?d")
++	(ior:HI (and:HI (match_operand:HI 1 "register_operand" "d,0")
++			(const_int 255))
++		(match_operand:HI 2 "const_int_operand" "n,n")))]
++  "TUNE_68000_10 && (INTVAL (operands[2]) & 255) == 0"
++{
++  if (which_alternative == 1)
++    return "and%.w #255,%0\;or%.w %2,%0";
++  operands[1] = gen_lowpart (QImode, operands[1]);
++  return "move%.w %2,%0\;move%.b %1,%0";
++})
++
++;; The combine pass makes a bit field of a word that gets a new high byte
++(define_insn_and_split "*insv_high_byte"
++  [(set (zero_extract:SI (subreg:SI (match_operand:HI 0 "register_operand" "+d") 0)
++			 (const_int 8) (const_int 16))
++	(lshiftrt:SI
++	  (subreg:SI (ashift:HI (match_operand:HI 1 "register_operand" "d")
++				(const_int 8)) 0)
++	  (const_int 8)))]
++  "TUNE_68000_10 && can_create_pseudo_p ()"
++  "#"
++  "&& 1"
++  [(set (match_dup 0)
++	(ior:HI (and:HI (match_dup 0) (const_int 255))
++		(ashift:HI (match_dup 1) (const_int 8))))])
++
++(define_insn_and_split "*insv_high_byte_const"
++  [(set (zero_extract:SI (subreg:SI (match_operand:HI 0 "register_operand" "+d") 0)
++			 (const_int 8) (const_int 16))
++	(match_operand:SI 1 "const_int_operand" "n"))]
++  "TUNE_68000_10 && can_create_pseudo_p ()"
++  "#"
++  "&& 1"
++  [(set (match_dup 0)
++	(ior:HI (and:HI (match_dup 0) (const_int 255)) (match_dup 1)))]
++{
++  operands[1] = gen_int_mode ((UINTVAL (operands[1]) & 255) << 8, HImode);
++})
++
++;; The same as high_byte_si below
++(define_insn_and_split "*high_byte_field"
++  [(set (match_operand:SI 0 "register_operand" "=d")
++	(and:SI (lshiftrt:SI
++		  (subreg:SI (match_operand:HI 1 "register_operand" "da") 0)
++		  (const_int 8))
++		(const_int 255)))]
++  "TUNE_68000_10"
++  "#"
++  "&& reload_completed"
++  [(set (match_dup 0)
++	(zero_extend:SI (unspec:QI [(match_dup 1)] UNSPEC_HIGH_BYTE)))])
++
++;; Only the high byte of a word: 16 cycles instead of 22 for lsr.w #8
++(define_insn "*high_byte_qi"
++  [(set (match_operand:QI 0 "nonimmediate_operand" "=dm")
++	(subreg:QI (lshiftrt:HI (match_operand:HI 1 "register_operand" "da")
++				(const_int 8)) 1))]
++  "TUNE_68000_10 && !push_operand (operands[0], QImode)"
++  "move%.w %1,%-\;move%.b %+,%0")
++
++;; A shift by one position of two bytes, the bit goes through the X flag
++(define_insn "*rl_qi"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (plus:QI (match_operand:QI 1 "register_operand" "0")
++			 (match_dup 1))
++		(lshiftrt:QI (match_operand:QI 2 "register_operand" "d")
++			     (const_int 7))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;add%.b %3,%3\;addx%.b %0,%0")
++
++(define_insn "*rl_qi_swapped"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (lshiftrt:QI (match_operand:QI 2 "register_operand" "d")
++			     (const_int 7))
++		(plus:QI (match_operand:QI 1 "register_operand" "0")
++			 (match_dup 1))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;add%.b %3,%3\;addx%.b %0,%0")
++
++(define_insn "*rl_qi_shift"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (ashift:QI (match_operand:QI 1 "register_operand" "0") (const_int 1))
++		(lshiftrt:QI (match_operand:QI 2 "register_operand" "d")
++			     (const_int 7))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;add%.b %3,%3\;addx%.b %0,%0")
++
++(define_insn "*rl_qi_shift_swapped"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (lshiftrt:QI (match_operand:QI 2 "register_operand" "d")
++			     (const_int 7))
++		(ashift:QI (match_operand:QI 1 "register_operand" "0") (const_int 1))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;add%.b %3,%3\;addx%.b %0,%0")
++
++(define_insn "*rr_qi"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (lshiftrt:QI (match_operand:QI 1 "register_operand" "0")
++			     (const_int 1))
++		(ashift:QI (match_operand:QI 2 "register_operand" "d")
++			   (const_int 7))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;lsr%.b #1,%3\;roxr%.b #1,%0")
++
++(define_insn "*rr_qi_swapped"
++  [(set (match_operand:QI 0 "register_operand" "=d")
++	(ior:QI (ashift:QI (match_operand:QI 2 "register_operand" "d")
++			   (const_int 7))
++		(lshiftrt:QI (match_operand:QI 1 "register_operand" "0")
++			     (const_int 1))))
++   (clobber (match_scratch:QI 3 "=&d"))]
++  "TUNE_68000_10"
++  "move%.b %2,%3\;lsr%.b #1,%3\;roxr%.b #1,%0")
++
++;; One bit from one end of a byte to the other: 16 cycles instead of 20
++(define_peephole2
++  [(set (match_operand:QI 0 "register_operand" "")
++	(lshiftrt:QI (match_dup 0) (const_int 7)))]
++  "TUNE_68000_10 && DATA_REG_P (operands[0]) && optimize_insn_for_speed_p ()"
++  [(set (match_dup 0) (rotate:QI (match_dup 0) (const_int 1)))
++   (set (match_dup 0) (and:QI (match_dup 0) (const_int 1)))])
++
++(define_peephole2
++  [(set (match_operand:QI 0 "register_operand" "")
++	(ashift:QI (match_dup 0) (const_int 7)))]
++  "TUNE_68000_10 && DATA_REG_P (operands[0]) && optimize_insn_for_speed_p ()"
++  [(set (match_dup 0) (rotate:QI (match_dup 0) (const_int 7)))
++   (set (match_dup 0) (and:QI (match_dup 0) (const_int -128)))])
++
++;; A mask for the low byte that was loaded into the result
++(define_mode_iterator MASKREG [HI SI])
++(define_mode_iterator WIDE [HI SI])
++
++(define_peephole2
++  [(set (match_operand:MASKREG 0 "register_operand" "") (const_int 255))
++   (set (match_operand:WIDE 1 "register_operand" "")
++	(and:WIDE (match_dup 1)
++		  (match_operand:WIDE 2 "nonimmediate_operand" "")))]
++  "TUNE_68000_10 && DATA_REG_P (operands[0])
++   && REGNO (operands[0]) == REGNO (operands[1])
++   && GET_MODE_SIZE (<MASKREG:MODE>mode) >= GET_MODE_SIZE (<WIDE:MODE>mode)
++   && (REG_P (operands[2]) ? DATA_REG_P (operands[2])
++       : MEM_P (operands[2]) && !MEM_VOLATILE_P (operands[2])
++	 && !side_effects_p (operands[2]))
++   && !reg_overlap_mentioned_p (operands[0], operands[2])"
++  [(set (match_dup 0) (const_int 0))
++   (set (strict_low_part (match_dup 3)) (match_dup 4))]
++{
++  operands[3] = gen_lowpart (QImode, operands[0]);
++  operands[4] = gen_lowpart (QImode, operands[2]);
++})
++
 +;; The high byte of a word.  20 cycles instead of 26 for move.w and lsr.w #8.
 +(define_insn "*high_byte"
-+  [(set (match_operand:HI 0 "register_operand" "=&d")
++  [(set (match_operand:HI 0 "register_operand" "=d")
 +	(zero_extend:HI
-+	  (unspec:QI [(match_operand:HI 1 "register_operand" "d")]
++	  (unspec:QI [(match_operand:HI 1 "register_operand" "da")]
 +		     UNSPEC_HIGH_BYTE)))]
 +  "TUNE_68000_10"
 +  "move%.w %1,%-\;clr%.w %0\;move%.b %+,%0")
 +
 +(define_insn "*high_byte_si"
-+  [(set (match_operand:SI 0 "register_operand" "=&d")
++  [(set (match_operand:SI 0 "register_operand" "=d")
 +	(zero_extend:SI
-+	  (unspec:QI [(match_operand:HI 1 "register_operand" "d")]
++	  (unspec:QI [(match_operand:HI 1 "register_operand" "da")]
 +		     UNSPEC_HIGH_BYTE)))]
 +  "TUNE_68000_10"
 +  "move%.w %1,%-\;moveq #0,%0\;move%.b %+,%0")
@@ -3328,6 +3716,15 @@ diff -ru a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
 +   && REGNO (operands[0]) != REGNO (operands[1])"
 +  [(set (match_dup 0)
 +	(zero_extend:HI (unspec:QI [(match_dup 1)] UNSPEC_HIGH_BYTE)))])
++
++;; In the same register it is 20 cycles instead of 22, and 24 on the bus of an
++;; Atari ST
++(define_peephole2
++  [(set (match_operand:HI 0 "register_operand" "")
++	(lshiftrt:HI (match_dup 0) (const_int 8)))]
++  "TUNE_68000_10 && optimize_insn_for_speed_p () && DATA_REG_P (operands[0])"
++  [(set (match_dup 0)
++	(zero_extend:HI (unspec:QI [(match_dup 0)] UNSPEC_HIGH_BYTE)))])
 +
 +;; In memory it is the first byte
 +(define_peephole2
