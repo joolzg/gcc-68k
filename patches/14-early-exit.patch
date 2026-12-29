@@ -1,0 +1,504 @@
+A function that can return in its first block does so before it saves registers.  Values
+of that block that are in saved registers or on the stack get there after the test.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -196,6 +196,7 @@
+ static int m68k_address_cost (rtx, machine_mode, addr_space_t, bool);
+ static const char *m68k_invalid_within_doloop (const rtx_insn *);
+ static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
++static rtl_opt_pass *make_pass_m68k_early_exit (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_free_regs (gcc::context *);
+ #if M68K_HONOR_TARGET_STRICT_ALIGNMENT
+ static bool m68k_return_in_memory (const_tree, const_tree);
+@@ -569,6 +570,8 @@
+ static void
+ m68k_option_override (void)
+ {
++  register_pass (make_pass_m68k_early_exit (g), PASS_POS_INSERT_BEFORE,
++		 "pro_and_epilogue", 1);
+   register_pass (make_pass_m68k_autoinc (g), PASS_POS_INSERT_AFTER,
+ 		 "cprop_hardreg", 1);
+   register_pass (make_pass_m68k_free_regs (g), PASS_POS_INSERT_AFTER,
+@@ -11279,6 +11282,481 @@
+   return new pass_m68k_free_regs (ctxt);
+ }
+ 
++/* A pass that helps a function to return before it saves registers.
++
++     f:	movem.l d2-d7,-(sp)		f:	tst.b (a0)
++	move.b (a0),d4				jeq .L2
++	jeq .L2				from	movem.l d2-d7,-(sp)
++	...					move.b (a0),d4
++
++   GCC does that when the first block uses none of the registers that have to
++   be saved, and not the stack.  So load such a register later, or use another
++   one in the first block.  */
++
++namespace {
++
++const pass_data pass_data_m68k_early_exit =
++{
++  RTL_PASS, "m68k_early_exit", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
++  TODO_df_finish
++};
++
++class pass_m68k_early_exit : public rtl_opt_pass
++{
++public:
++  pass_m68k_early_exit (gcc::context *ctxt)
++    : rtl_opt_pass (pass_data_m68k_early_exit, ctxt) {}
++  bool gate (function *) final override
++    { return optimize > 0 && flag_shrink_wrap && TUNE_68000_10
++	     && !TARGET_COLDFIRE && !flag_pic; }
++  unsigned int execute (function *) final override;
++
++private:
++  static bool saved_p (unsigned regno)
++    { return (regno < SP_REG && !call_used_regs[regno] && !fixed_regs[regno]
++	      && !global_regs[regno]); }
++  bool needs_save_p (const_rtx);
++  static bool mentions_p (const_rtx, const_rtx);
++  bool leaves_p (basic_block);
++  void use_source (basic_block, rtx);
++  bool sink (basic_block, rtx, vec<rtx> &);
++  bool rename (basic_block, basic_block, rtx, vec<rtx> &);
++};
++
++/* Return true if X uses the stack or a register that has to be saved.  */
++
++bool
++pass_m68k_early_exit::needs_save_p (const_rtx x)
++{
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, x, NONCONST)
++    if (REG_P (*iter))
++      for (unsigned r = REGNO (*iter); r < END_REGNO (*iter); r++)
++	if (r == SP_REG || r >= FIRST_PSEUDO_REGISTER || saved_p (r))
++	  return true;
++  return false;
++}
++
++/* Return true if PATTERN reads or changes X, a register or a place on the
++   stack.  reg_overlap_mentioned_p does not count a register that is only
++   set.  */
++
++bool
++pass_m68k_early_exit::mentions_p (const_rtx x, const_rtx pattern)
++{
++  if (REG_P (x))
++    return m68k_mentions_p (x, pattern);
++  const HOST_WIDE_INT at = INTVAL (XEXP (XEXP (x, 0), 1));
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, pattern, NONCONST)
++    if (MEM_P (*iter) && GET_CODE (XEXP (*iter, 0)) == PLUS
++	&& XEXP (XEXP (*iter, 0), 0) == stack_pointer_rtx
++	&& CONST_INT_P (XEXP (XEXP (*iter, 0), 1))
++	&& IN_RANGE (INTVAL (XEXP (XEXP (*iter, 0), 1)), at - 3, at + 3))
++      return true;
++  return false;
++}
++
++/* Return true if the function ends after BB without a need for saved
++   registers.  */
++
++bool
++pass_m68k_early_exit::leaves_p (basic_block bb)
++{
++  for (int i = 0; i < 4; i++)
++    {
++      rtx_insn *insn;
++      if (bb == EXIT_BLOCK_PTR_FOR_FN (cfun))
++	return true;
++      FOR_BB_INSNS (bb, insn)
++	if (NONDEBUG_INSN_P (insn)
++	    && (CALL_P (insn) || asm_noperands (PATTERN (insn)) >= 0
++		|| needs_save_p (PATTERN (insn))))
++	  return false;
++      if (!single_succ_p (bb) || (single_succ_edge (bb)->flags & EDGE_COMPLEX))
++	return false;
++      bb = single_succ (bb);
++    }
++  return false;
++}
++
++/* When X is a copy of another register in BB, use that one as long as it does
++   not change.  */
++
++void
++pass_m68k_early_exit::use_source (basic_block bb, rtx x)
++{
++  rtx_insn *insn, *next;
++  rtx src = NULL_RTX;
++  machine_mode mode = VOIDmode;
++  auto_vec<rtx_insn *> uses, copies;
++
++  if (!REG_P (x))
++    return;
++  FOR_BB_INSNS (bb, insn)
++    {
++      if (!NONDEBUG_INSN_P (insn))
++	continue;
++      const bool found = mentions_p (x, PATTERN (insn));
++      rtx set = GET_CODE (PATTERN (insn)) == SET ? PATTERN (insn) : NULL_RTX;
++      if (!src)
++	{
++	  if (!found)
++	    continue;
++	  if (!set || !REG_P (SET_DEST (set)) || !REG_P (SET_SRC (set))
++	      || REGNO (SET_DEST (set)) != REGNO (x)
++	      || needs_save_p (SET_SRC (set)))
++	    return;
++	  src = SET_SRC (set);
++	  mode = GET_MODE (src);
++	  if (REG_NREGS (src) != 1)
++	    return;
++	  continue;
++	}
++      if (!found)
++	{
++	  if (reg_set_p (src, insn))
++	    src = pc_rtx;
++	  continue;
++	}
++      if (src == pc_rtx)
++	return;
++      if (set && rtx_equal_p (SET_DEST (set), src) && REG_P (SET_SRC (set))
++	  && REGNO (SET_SRC (set)) == REGNO (x)
++	  && GET_MODE (SET_SRC (set)) == mode)
++	{
++	  copies.safe_push (insn);
++	  continue;
++	}
++      if (reg_set_p (x, insn) || reg_set_p (src, insn))
++	return;
++      subrtx_iterator::array_type array;
++      FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++	if (REG_P (*iter) && REGNO (*iter) == REGNO (x)
++	    && GET_MODE_SIZE (GET_MODE (*iter)) > GET_MODE_SIZE (mode))
++	  return;
++      uses.safe_push (insn);
++    }
++  if (!src || (uses.is_empty () && copies.is_empty ()))
++    return;
++  if (src == pc_rtx)
++    /* It changes after the last use, so the copy cannot be done later.  */
++    return;
++
++  for (rtx_insn *i : uses)
++    {
++      subrtx_ptr_iterator::array_type array;
++      FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (i), NONCONST)
++	if (REG_P (**iter) && REGNO (**iter) == REGNO (x))
++	  {
++	    validate_change (i, *iter, gen_rtx_REG (GET_MODE (**iter),
++						    REGNO (src)), true);
++	    iter.skip_subrtxes ();
++	  }
++    }
++  if (!apply_change_group ())
++    return;
++  FOR_BB_INSNS_SAFE (bb, insn, next)
++    if (copies.contains (insn))
++      delete_insn (insn);
++    else if (NONDEBUG_INSN_P (insn))
++      {
++	rtx note;
++	while ((note = find_regno_note (insn, REG_DEAD, REGNO (x)))
++	       || (note = find_regno_note (insn, REG_DEAD, REGNO (src))))
++	  remove_note (insn, note);
++	df_insn_rescan (insn);
++      }
++}
++
++/* X, a register or a place on the stack, gets its value in one instruction of
++   BB, and only the jump at the end uses it.  Let the jump use that value
++   itself.  The instruction goes in LATER.  */
++
++bool
++pass_m68k_early_exit::sink (basic_block bb, rtx x, vec<rtx> &later)
++{
++  rtx_insn *insn, *def = NULL, *jump = BB_END (bb);
++  bool used = false;
++
++  FOR_BB_INSNS (bb, insn)
++    {
++      if (!NONDEBUG_INSN_P (insn))
++	continue;
++      if (!def)
++	{
++	  if (!mentions_p (x, PATTERN (insn)))
++	    continue;
++	  if (!NONJUMP_INSN_P (insn) || GET_CODE (PATTERN (insn)) != SET
++	      || !rtx_equal_p (SET_DEST (PATTERN (insn)), x)
++	      || mentions_p (x, SET_SRC (PATTERN (insn)))
++	      || side_effects_p (SET_SRC (PATTERN (insn))))
++	    return false;
++	  def = insn;
++	  continue;
++	}
++      if (insn == jump)
++	{
++	  used = mentions_p (x, PATTERN (insn));
++	  break;
++	}
++      if (mentions_p (x, PATTERN (insn))
++	  || modified_in_p (SET_SRC (PATTERN (def)), insn))
++	return false;
++    }
++  if (!def)
++    return false;
++
++  rtx src = SET_SRC (PATTERN (def));
++  if (used)
++    {
++      if (GET_CODE (PATTERN (jump)) != SET)
++	return false;
++      rtx cond = XEXP (SET_SRC (PATTERN (jump)), 0);
++      bool found = false;
++      if (!COMPARISON_P (cond))
++	return false;
++      for (int i = 0; i < 2; i++)
++	if (rtx_equal_p (XEXP (cond, i), x))
++	  {
++	    validate_change (jump, &XEXP (cond, i), copy_rtx (src), true);
++	    found = true;
++	  }
++      if (mentions_p (x, PATTERN (jump)) || !found)
++	{
++	  cancel_changes (0);
++	  return false;
++	}
++      if (!apply_change_group ())
++	return false;
++    }
++  later.safe_push (copy_rtx (PATTERN (def)));
++  if (dump_file)
++    fprintf (dump_file, "insn %d done after the jump\n", INSN_UID (def));
++  delete_insn (def);
++  df_insn_rescan (jump);
++  return true;
++}
++
++/* Use a register that does not have to be saved for X in BB.  LONG is the block
++   after it that needs X, LATER gets the copy for it.  */
++
++bool
++pass_m68k_early_exit::rename (basic_block bb, basic_block longer, rtx x,
++			      vec<rtx> &later)
++{
++  rtx_insn *insn;
++  HARD_REG_SET busy;
++  CLEAR_HARD_REG_SET (busy);
++  edge e;
++  edge_iterator ei;
++  for (unsigned r = 0; r < SP_REG; r++)
++    {
++      if (REGNO_REG_SET_P (df_get_live_in (bb), r))
++	SET_HARD_REG_BIT (busy, r);
++      FOR_EACH_EDGE (e, ei, bb->succs)
++	if (REGNO_REG_SET_P (df_get_live_in (e->dest), r))
++	  SET_HARD_REG_BIT (busy, r);
++    }
++  /* It has to be set before it is used, and never as a part of a pair.  */
++  bool set = false;
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn))
++      {
++	df_ref ref;
++	FOR_EACH_INSN_DEF (ref, insn)
++	  if (DF_REF_REGNO (ref) < SP_REG)
++	    SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++	FOR_EACH_INSN_USE (ref, insn)
++	  if (DF_REF_REGNO (ref) < SP_REG)
++	    SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++	if (!mentions_p (x, PATTERN (insn)))
++	  continue;
++	if (!set
++	    && (GET_CODE (PATTERN (insn)) != SET
++		|| !rtx_equal_p (SET_DEST (PATTERN (insn)), x)
++		|| mentions_p (x, SET_SRC (PATTERN (insn)))))
++	  return false;
++	set = true;
++	if (REG_P (x))
++	  {
++	    subrtx_iterator::array_type array;
++	    FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++	      if (REG_P (*iter) && mentions_p (x, *iter)
++		  && (REG_NREGS (*iter) > 1 || GET_MODE_CLASS (GET_MODE (*iter))
++					       != MODE_INT))
++		return false;
++	  }
++      }
++  if (!set)
++    return false;
++
++  for (unsigned r = 0; r < SP_REG; r++)
++    {
++      if (!call_used_regs[r] || fixed_regs[r] || global_regs[r]
++	  || TEST_HARD_REG_BIT (busy, r)
++	  || (REG_P (x) && (r < 8) != (REGNO (x) < 8)))
++	continue;
++      FOR_BB_INSNS (bb, insn)
++	if (NONDEBUG_INSN_P (insn))
++	  {
++	    subrtx_ptr_iterator::array_type array;
++	    FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (insn), NONCONST)
++	      if (REG_P (x) ? REG_P (**iter) && REGNO (**iter) == REGNO (x)
++		  : rtx_equal_p (**iter, x))
++		{
++		  validate_change (insn, *iter,
++				   gen_rtx_REG (GET_MODE (**iter), r), true);
++		  iter.skip_subrtxes ();
++		}
++	  }
++      if (!apply_change_group ())
++	continue;
++      if (dump_file)
++	fprintf (dump_file, "%s used in the first block\n", reg_names[r]);
++      bool needed = false;
++      for (rtx pattern : later)
++	needed |= mentions_p (x, pattern);
++      if (!REG_P (x))
++	later.safe_push (gen_rtx_SET (copy_rtx (x),
++				      gen_rtx_REG (GET_MODE (x), r)));
++      else if (REGNO_REG_SET_P (df_get_live_in (longer), REGNO (x))
++	       || needed)
++	later.safe_push (gen_rtx_SET (gen_rtx_REG (SImode, REGNO (x)),
++				      gen_rtx_REG (SImode, r)));
++      FOR_BB_INSNS (bb, insn)
++	if (NONDEBUG_INSN_P (insn))
++	  {
++	    rtx note;
++	    if (REG_P (x))
++	      while ((note = find_regno_note (insn, REG_DEAD, REGNO (x)))
++		     || (note = find_regno_note (insn, REG_UNUSED, REGNO (x))))
++		remove_note (insn, note);
++	    df_insn_rescan (insn);
++	  }
++      return true;
++    }
++  return false;
++}
++
++unsigned int
++pass_m68k_early_exit::execute (function *)
++{
++  edge entry = single_succ_edge (ENTRY_BLOCK_PTR_FOR_FN (cfun)), e;
++  basic_block bb = entry->dest;
++  rtx_insn *insn;
++
++  if (frame_pointer_needed || crtl->calls_eh_return || cfun->calls_setjmp
++      || crtl->profile || cfun->static_chain_decl
++      || m68k_get_function_kind (current_function_decl)
++	 != m68k_fk_normal_function
++      || !single_pred_p (bb) || EDGE_COUNT (bb->succs) != 2
++      || !any_condjump_p (BB_END (bb)))
++    return 0;
++
++  df_analyze ();
++  edge out = EDGE_SUCC (bb, 0), go = EDGE_SUCC (bb, 1);
++  if (!leaves_p (out->dest))
++    std::swap (out, go);
++  if (!leaves_p (out->dest) || leaves_p (go->dest)
++      || ((out->flags | go->flags) & EDGE_COMPLEX))
++    return 0;
++
++  /* The frame stays what it was for the register allocator, also when a
++     register is not used any more after this.  */
++  m68k_compute_frame_layout ();
++
++  /* What is in the way.  */
++  auto_vec<rtx> ways;
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn))
++      {
++	if (CALL_P (insn) || asm_noperands (PATTERN (insn)) >= 0
++	    || GET_CODE (PATTERN (insn)) == PARALLEL
++	    || (GET_CODE (PATTERN (insn)) != SET
++		&& needs_save_p (PATTERN (insn))))
++	  return 0;
++	subrtx_iterator::array_type array;
++	FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++	  {
++	    const_rtx x = *iter;
++	    if (MEM_P (x) && needs_save_p (XEXP (x, 0))
++		&& GET_CODE (XEXP (x, 0)) == PLUS
++		&& XEXP (XEXP (x, 0), 0) == stack_pointer_rtx
++		&& CONST_INT_P (XEXP (XEXP (x, 0), 1)))
++	      {
++		/* A part of the frame, not an argument.  */
++		const HOST_WIDE_INT at = INTVAL (XEXP (XEXP (x, 0), 1));
++		if (GET_MODE (x) != SImode || MEM_VOLATILE_P (x)
++		    || at < current_frame.offset
++		    || at + 4 > current_frame.offset + current_frame.size)
++		  return 0;
++		iter.skip_subrtxes ();
++	      }
++	    else if (REG_P (x) && needs_save_p (x))
++	      {
++		if (REGNO (x) >= SP_REG || REG_NREGS (x) != 1
++		    || GET_MODE_CLASS (GET_MODE (x)) != MODE_INT)
++		  return 0;
++	      }
++	    else
++	      continue;
++	    bool known = false;
++	    for (rtx y : ways)
++	      known |= (REG_P (x) ? REG_P (y) && REGNO (x) == REGNO (y)
++			: rtx_equal_p (x, y));
++	    if (!known)
++	      ways.safe_push (copy_rtx (const_cast<rtx> (x)));
++	  }
++      }
++  if (ways.is_empty () || ways.length () > 4)
++    return 0;
++
++  /* Every one of them costs about 8 cycles when the function goes on.  A saved
++     register has 16 cycles.  */
++  int regs = 0;
++  for (unsigned r = 0; r < SP_REG; r++)
++    regs += saved_p (r) && df_regs_ever_live_p (r);
++  const int gain = regs * 16 + 20, loss = ways.length () * 8;
++  if (out->probability.initialized_p ()
++      && out->probability.apply (gain * 100)
++	 < out->probability.invert ().apply (loss * 100))
++    return 0;
++
++  auto_vec<rtx> later;
++  for (rtx x : ways)
++    use_source (bb, x);
++  for (int i = ways.length () - 1; i >= 0; i--)
++    if (!sink (bb, ways[i], later) && !rename (bb, go->dest, ways[i], later))
++      break;
++  if (later.is_empty ())
++    return 0;
++
++  /* The last one has to be first.  */
++  start_sequence ();
++  for (int i = later.length () - 1; i >= 0; i--)
++    emit_insn (later[i]);
++  rtx_insn *seq = end_sequence ();
++  FOR_BB_INSNS (bb, insn)
++    if (DEBUG_BIND_INSN_P (insn)
++	&& needs_save_p (INSN_VAR_LOCATION_LOC (insn)))
++      {
++	INSN_VAR_LOCATION_LOC (insn) = gen_rtx_UNKNOWN_VAR_LOC ();
++	df_insn_rescan (insn);
++      }
++  insert_insn_on_edge (seq, go);
++  commit_edge_insertions ();
++  return 0;
++}
++
++} // anon namespace
++
++static rtl_opt_pass *
++make_pass_m68k_early_exit (gcc::context *ctxt)
++{
++  return new pass_m68k_early_exit (ctxt);
++}
++
+ /* A pass that uses (a0)+ where GCC made (a0), 2(a0), 4(a0) and one addition of
+    it.  An address with an offset takes 4 cycles and 2 bytes more.  */
+ 

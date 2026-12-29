@@ -1,0 +1,20 @@
+A 64 bit value shifted left by 32 and pushed from the stack was read from the wrong
+place: the first push had already moved the stack pointer.
+
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -4551,8 +4551,13 @@
+   [(set (match_dup 0) (const_int 0))
+    (set (match_dup 0) (match_dup 1))]
+ {
+-  operands[0] = adjust_address(operands[0], SImode, 0);
+   operands[1] = gen_lowpart(SImode, operands[1]);
++  /* The first push moves the stack pointer.  */
++  if (push_operand (operands[0], DImode)
++      && MEM_P (operands[1])
++      && reg_mentioned_p (stack_pointer_rtx, XEXP (operands[1], 0)))
++    operands[1] = adjust_address (operands[1], SImode, 4);
++  operands[0] = adjust_address(operands[0], SImode, 0);
+ })
+ 
+ (define_split
