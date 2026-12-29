@@ -12,5 +12,5 @@ for p in Xenophobe Converted/{Asteroids,Galaga,Pheonix,Tempest,BattleZone}; do
   python3 -I -c "
 import json
 for c in json.load(open('$ST/$p/build_atari/compile_commands.json')):
-    if c['file'].endswith('.c'): print('$p',c['file'])" 2>/dev/null; done | sort -u | xargs -P 10 -L1 bash -c 'one $0 $1'
+    if c['file'].endswith('.c'): print('$p',c['file'])" 2>/dev/null; done | sort -u | xargs -P ${JOBS:-10} -L1 bash -c 'one $0 $1'
 echo "$FLAGS: $(cat $D/*.cyc | awk '{c+=$1;n++} END{print n" instructions, "c" cycles"}'), $(cat $D/*.bin | wc -c) bytes"

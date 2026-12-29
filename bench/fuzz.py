@@ -22,6 +22,12 @@ def e(v, d):
     if c == 10: return f"({a} {R.choice(['*', '/ 10 +', '% 10 +', '/ 7 +', '* 40 +'])} {b})" if R.random() < .6 else f"({a} ? {b} : {e(v, d-1)})"
     k = R.choice(["", "+1", "+2"]); i = f"({a} & 31)"
     return R.choice([f"(ab[{i}] << 8 | ab[{i}+1])", f"(ab[{i}+1] << 8 | ab[{i}])", f"(~{a})", f"(-{a})"])
+def tail(v, rt, regs):  # end with a call, through a pointer or not: a jump, the arguments must survive it
+    h = [x for x in H if x[0] in RT and RT[x[0]] == (rt, regs)] or [x for x in H if RT[x[0]][0] == rt]
+    if not h: return None
+    n, ps = R.choice(h)
+    return f"{n}(" + ", ".join((R.choice([w for w in PV if w[1] == t] or [(t[:-2].replace("u8", "ab").replace("u16", "aw") + f" + {R.randrange(32)}", t)])[0] if t.endswith(" *") else R.choice([x for x in v if "(" not in x])) for t in ps) + ")"
+RT = {}; PV = []
 def lv(v): return R.choice([R.choice(v)] * 3 + [f"ab[{e(v,1)} & 63]", f"aw[{e(v,1)} & 63]", f"al[{e(v,1)} & 63]", f"st[{e(v,1)} & 15].{R.choice('abcdef')}"])
 def s(v, d, ind, loops):
     p = "  " * ind; c = R.randrange(10)
@@ -46,9 +52,16 @@ for f in range(9):
         print(f"  {R.choice(T)} v{i} = {e(v, 2)};"); v.append(f"v{i}")
     if R.random() < .3: print(f"  if ({e(v, 1)}) return {e(v, 2)};")
     for _ in range(R.randint(0, 3)): s(v, 1, 1, 1)
-    print(f"  return {e(v, 3)};\n}}")
-    if R.random() < .4: print(f"{attr}{rt} (*volatile ph{f})(" + ", ".join(ps) + f") = h{f};"); H.append((f"ph{f}", ps))
-    else: H.append((f"h{f}", ps))
+    PV[:] = [(f"a{i}", t) for i, t in enumerate(ps) if t.endswith(" *")]
+    big = R.random() < .1
+    if R.random() < .5 and (c := tail(v, rt, regs)):
+        if big: print("  volatile u8 big[33000]; big[a0 ? 5 : 32999] = 1; __asm__ volatile (\"\" ::: \"d2\", \"d3\", \"d4\", \"a2\", \"a3\");")
+        print(f"  if ({e(v, 1)}) return {c};")
+        if (c2 := tail(v, rt, regs)): print(f"  return {c2};\n}}")
+        else: print(f"  return {e(v, 3)};\n}}")
+    else: print(f"  return {e(v, 3)};\n}}")
+    if R.random() < .4: print(f"{attr}{rt} (*volatile ph{f})(" + ", ".join(ps) + f") = h{f};"); H.append((f"ph{f}", ps)); RT[f"ph{f}"] = (rt, regs)
+    else: H.append((f"h{f}", ps)); RT[f"h{f}"] = (rt, regs)
 fs = 6
 for f in range(fs):
     L = [(f"v{i}", R.choice(T)) for i in range(R.randint(3, 7))]
