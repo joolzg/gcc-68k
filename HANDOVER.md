@@ -2,6 +2,7 @@
 
 The compiler works and is installed in `toolchain/`, with patches 01 to 16. Patches 15 and 16 fix three wrong-code bugs of GCC
 itself. The games were built before those two, but their C code is the same with and without them.
+Other programs should be built again.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
@@ -47,7 +48,7 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r10a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r11a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
@@ -56,20 +57,25 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r9f` in it is the
-compiler with patches 01 to 14, `r10e` the one with all, to compare with. For a trial compiler `r10a`:
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r10e` in it is
+the installed compiler, with patches 01 to 16, to compare with. For a trial compiler `r11a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/chk.sh r10a r9f 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r10a -B$PWD/opt/r10a/` | Galaga in Hatari. Compare `galdyn/r10a/z80.bin` with `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r10a -B$PWD/build/work/opt/r10a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r10a` | Code of all games in `as/r10a`, for `bench/saved.py` |
+| `bash build/work/chk.sh r11a r10e 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r11a -B$PWD/opt/r11a/` | Galaga in Hatari. `galdyn/r11a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r11a -B$PWD/build/work/opt/r11a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r11a` | Code of all games in `as/r11a`. Use it with `bench/saved.py`, and `diff -rq` it with `as/r10e` to see if a change affects the games |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r11a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r11a $PWD/build/work/opt/w11a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 
-`build/work/opt/w10a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w11a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
+
+Run `fuzz.sh` with all four generators: without `GEN`, and with `GEN=fuzz64.py`, `GEN=fuzzexit.py` and `GEN=fuzzcopy.py`. All of
+them have to give 0 differences.
 
 ## What went wrong before
 
@@ -78,6 +84,9 @@ same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it
   `fuzzexit.py` and `fuzzcopy.py`. The original GCC has to agree with itself on every new generator first.
 - **Look at GCC's list of open m68k bugs** now and then. Patches 15 and 16 come from there. None of our tests had found these
   bugs, and our optimizations made one of them more frequent.
+- **An instruction that steps a register** (`(%a0)+`) may use the same register in its other address in RTL, but the 68000 does it
+  differently. `m68k_fix_stepped_registers` corrects this at the end, for all passes. `fatal_insn` there means a case that is
+  not handled yet: better than wrong code.
 - **Interrupt handlers** are only covered by `irq.sh`. A handler once used a register it had not saved.
 - **Register pairs:** `d5` can be half of the 64 bit value in `d4:d5`. Use `m68k_mentions_p`, not `reg_mentioned_p`.
 - **`reg_overlap_mentioned_p`** does not count a register that is only set.

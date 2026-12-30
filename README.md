@@ -26,6 +26,9 @@ It downloads the sources, checks them and applies `patches/`:
 | 15 | Bugs in GCC: loops that copy to or from a fixed address, as a screen, could write or read at the wrong place. Also a compiler crash |
 | 16 | Bug in GCC: a store that was still needed was sometimes deleted |
 
+Build programs again that were made without patches 15 and 16, or with another GCC 15 or 16, mainly if they copy to a fixed
+address. They can be wrong without any warning.
+
 ## Arguments in registers
 
 Functions that are `static` and only called directly get their arguments in registers: two numbers in `d0` and `d1`,
