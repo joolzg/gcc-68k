@@ -1,7 +1,7 @@
 # Handover, 30 December 2026
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 16. Patches 15 and 16 fix three wrong-code bugs of GCC
-itself. The games were built before those two, but their C code is the same with and without them.
+The compiler works and is installed in `toolchain/`, with patches 01 to 17. Patches 15 to 17 fix seven wrong-code bugs of GCC
+itself. The games were built before those three, but their C code is the same with and without them.
 Other programs should be built again.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
@@ -29,7 +29,11 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
 ## Open work, in this order
 
 1. **Play Asteroids, BattleZone and Tempest** for a while.
-2. **Go through the open m68k bugs of GCC** for wrong code on the 68000. There are about 70, and ten of them were read.
+2. **Three open bugs of GCC that are still in our compiler.** None of them gives wrong code in a C program with normal flags:
+   a compiler crash with `-mpcrel` ([PR 80786](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=80786)), one with `-O1 -fext-dce`
+   ([PR 127300](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=127300)), and a wrong result of functions that use
+   `__builtin_eh_return`, which only libgcc does, for C++ exceptions
+   ([PR 126736](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=126736)).
 3. **Send the bug reports.** The texts are in `reports/`. The user sends them, in their own words: GCC has
    [rules about AI](https://gcc.gnu.org/ai-policy.html) and does not take patches written by one.
 
@@ -41,6 +45,7 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
    | `gcc-pr125728-comment.md` | 05 | reported as PR 125728, with the same fix |
    | no text yet | 15 | half of it reported, as [PR 123853](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=123853). 64 bit copies that read at the wrong place are not in it |
    | not needed | 16 | reported as [PR 129019](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=129019), with the same fix |
+   | not needed | 17 | all four are reported: PR 66087, 127585, 128820 and 128845 |
 
 4. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. Do not go on with saving
    registers: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
@@ -82,8 +87,10 @@ them have to give 0 differences.
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
   add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py`,
   `fuzzexit.py` and `fuzzcopy.py`. The original GCC has to agree with itself on every new generator first.
-- **Look at GCC's list of open m68k bugs** now and then. Patches 15 and 16 come from there. None of our tests had found these
-  bugs, and our optimizations made one of them more frequent.
+- **Look at GCC's list of open m68k bugs** now and then. Patches 15 to 17 come from there. None of our tests had found these
+  bugs, and our optimizations made one of them more frequent. On 30 December 2026 the list had 70 bugs. All titles were read,
+  and the reports and examples of those that can matter for a 68000 without FPU. PR 129742 (an argument below the stack
+  pointer) is not in GCC 16. The example of PR 128820 works with and without our fix: we only saw the mistake in the source.
 - **An instruction that steps a register** (`(%a0)+`) may use the same register in its other address in RTL, but the 68000 does it
   differently. `m68k_fix_stepped_registers` corrects this at the end, for all passes. `fatal_insn` there means a case that is
   not handled yet: better than wrong code.

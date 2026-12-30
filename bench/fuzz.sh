@@ -18,5 +18,5 @@ one() {
   echo "ok $s"
 }
 export -f one
-seq "$3" $(($3+$4-1)) | xargs -P 9 -I{} bash -c 'one {}' > "$W/log"
+seq "$3" $(($3+$4-1)) | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' > "$W/log"
 grep -v '^ok' "$W/log" | head -${SHOW:-30}; echo "$(grep -c '^ok' "$W/log") programs, $(grep -c '^DIFF' "$W/log") differences, $(grep -c '^BADREF' "$W/log") bad references"

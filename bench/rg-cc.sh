@@ -36,7 +36,7 @@ export -f cc run one
 case $2 in
   kernels) for f in -O2 -O3 -Os; do kernels $f & done; wait
     paste -d' ' "$W"/result-{O2,O3,Os} | awk 'BEGIN{printf "%-16s%12s%12s%12s\n","rg-cc","-O2","-O3","-Os"} {printf "%-16s%12s%12s%12s%s\n",$1,$3,$6,$9,($2==$5&&$2==$8)?"":" DIFFERENT"}';;
-  fuzz) seq "$3" $(($3+$4-1)) | xargs -P "${JOBS:-6}" -I{} bash -c 'one {}' > "$W/log"
+  fuzz) seq "$3" $(($3+$4-1)) | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' > "$W/log"
     grep -v '^ok' "$W/log" | head -40; echo "$(grep -c '^ok' "$W/log") programs, $(grep -c '^DIFF' "$W/log") differences, $(grep -c '^B' "$W/log") not built";;
   *) sed -n '2,5p' "$0"; exit 1;;
 esac

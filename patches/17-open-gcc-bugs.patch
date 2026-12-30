@@ -1,0 +1,132 @@
+Four open bugs of GCC that give wrong code for the 68000:
+- PR 66087: the high half of a long long read with (%a0)+ stepped 4 bytes and not 8.
+- PR 128845: with -O1 or -fno-strict-aliasing, *(volatile int *) p = *p was deleted.
+- PR 128820: a move from memory to memory could keep an old offset (-ffold-mem-offsets).
+- PR 127585: tests and changes of bits in a volatile long only used one byte or word of it.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -194,6 +194,7 @@
+ static bool m68k_predict_doloop_p (class loop *);
+ static void m68k_near_branches (void);
+ static void m68k_reorg (void);
++static bool m68k_legitimate_combined_insn (rtx_insn *);
+ static int m68k_address_cost (rtx, machine_mode, addr_space_t, bool);
+ static const char *m68k_invalid_within_doloop (const rtx_insn *);
+ static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
+@@ -355,6 +356,9 @@
+ #undef TARGET_CALLEE_SAVE_COST
+ #define TARGET_CALLEE_SAVE_COST m68k_callee_save_cost
+ 
++#undef TARGET_LEGITIMATE_COMBINED_INSN
++#define TARGET_LEGITIMATE_COMBINED_INSN m68k_legitimate_combined_insn
++
+ #undef TARGET_LRA_P
+ #define TARGET_LRA_P m68k_use_lra_p
+ 
+@@ -13333,4 +13337,39 @@
+   return m68k_lra_p;
+ }
+ 
++/* Implement TARGET_LEGITIMATE_COMBINED_INSN.  The instructions for bits read
++   or write only the byte or the word that has them, which is wrong for a
++   volatile long.  A volatile word keeps its size.  See PR 127585.  */
++
++static bool
++m68k_legitimate_combined_insn (rtx_insn *insn)
++{
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
++    {
++      const_rtx x = *iter;
++      switch (GET_CODE (x))
++	{
++	case AND:
++	case IOR:
++	case XOR:
++	case ASHIFT:
++	case ASHIFTRT:
++	case LSHIFTRT:
++	case ZERO_EXTRACT:
++	case SIGN_EXTRACT:
++	  if (MEM_P (XEXP (x, 0))
++	      && MEM_VOLATILE_P (XEXP (x, 0))
++	      && GET_MODE (XEXP (x, 0)) != BLKmode
++	      && GET_MODE_SIZE (GET_MODE (XEXP (x, 0))) > 2)
++	    return false;
++	  break;
++
++	default:
++	  break;
++	}
++    }
++  return true;
++}
++
+ #include "gt-m68k.h"
+--- a/gcc/cselib.cc
++++ b/gcc/cselib.cc
+@@ -1204,12 +1204,13 @@
+ 	 || GET_CODE (dest) == STRICT_LOW_PART)
+     dest = XEXP (dest, 0);
+ 
++  /* Also without strict aliasing.  See PR 128845.  */
++  if (MEM_P (dest) && MEM_VOLATILE_P (dest))
++    return false;
++
+   if (!flag_strict_aliasing || !MEM_P (dest))
+     return true;
+ 
+-  if (MEM_VOLATILE_P (dest))
+-    return false;
+-
+   /* For a store we need to check that suppressing it will not change
+      the effective alias set.  */
+   rtx dest_addr = XEXP (dest, 0);
+--- a/gcc/fold-mem-offsets.cc
++++ b/gcc/fold-mem-offsets.cc
+@@ -256,6 +256,10 @@
+ static HOST_WIDE_INT
+ fold_offsets (rtx_insn *insn, rtx reg, bool analyze, bitmap foldable_insns);
+ 
++bool
++get_fold_mem_root (rtx_insn *insn, rtx *mem_out, rtx *reg_out,
++		   HOST_WIDE_INT *offset_out);
++
+ /*  Helper function for fold_offsets.
+ 
+     If DO_RECURSION is false and ANALYZE is true this function returns true iff
+@@ -545,6 +549,14 @@
+ 	  if (use_set && MEM_P (SET_DEST (use_set))
+ 	      && reg_mentioned_p (dest, SET_SRC (use_set)))
+ 	    return 0;
++
++	  /* Only the address that get_fold_mem_root finds gets the offset.  A
++	     move from memory to memory has another one, which would keep its
++	     old offset.  See PR 128820.  */
++	  rtx root_reg;
++	  if (get_fold_mem_root (use, NULL, &root_reg, NULL)
++	      && REGNO (root_reg) != REGNO (dest))
++	    return 0;
+ 	}
+ 
+       bitmap_set_bit (&can_fold_insns, INSN_UID (def));
+--- a/gcc/recog.cc
++++ b/gcc/recog.cc
+@@ -1565,6 +1565,16 @@
+ 	  && MEM_P (sub))
+ 	return false;
+ 
++      /* The address of a MEM with an auto-increment steps by the size of
++	 the MEM, so another mode would step by the wrong size.  See
++	 PR 66087.  */
++      if (!reload_completed
++	  && MEM_P (sub)
++	  && GET_RTX_CLASS (GET_CODE (XEXP (sub, 0))) == RTX_AUTOINC
++	  && maybe_ne (GET_MODE_SIZE (GET_MODE (op)),
++		       GET_MODE_SIZE (GET_MODE (sub))))
++	return false;
++
+       if (REG_P (sub)
+ 	  && REGNO (sub) < FIRST_PSEUDO_REGISTER
+ 	  && !REG_CAN_CHANGE_MODE_P (REGNO (sub), GET_MODE (sub), mode)

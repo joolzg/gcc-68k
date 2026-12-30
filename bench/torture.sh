@@ -16,5 +16,5 @@ one() {
   rm -f $e.*
 }
 export -f one
-{ if [[ -n ${TESTS:-} ]]; then printf "$T/%s.c\n" $TESTS; else ls "$T"/*.c; fi; } | xargs -P "${JOBS:-5}" -I{} bash -c 'one {}' | sort > "$RES"
+{ if [[ -n ${TESTS:-} ]]; then printf "$T/%s.c\n" $TESTS; else ls "$T"/*.c; fi; } | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' | sort > "$RES"
 echo "$RES: $(awk '{print $2}' "$RES" | sort | uniq -c | tr '\n' ' ')"
