@@ -1,0 +1,1141 @@
+Follow what is known about registers that are changed byte by byte:
+- A pass before register allocation keeps which bits of each register are always 0 or always 1, over all paths and after every jump. Tests with a known answer go away, and the code behind them. GCC forgets the whole register when a byte of it is written.
+- The sums in a += p[0]; a += p[1]; stay in one register, so that the register for the bytes is cleared only once.
+- A byte or word that is only extended after it was loaded is loaded in the right register at once.
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -202,6 +202,8 @@
+ static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_early_exit (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_free_regs (gcc::context *);
++static rtl_opt_pass *make_pass_m68k_known_bits (gcc::context *);
++static rtl_opt_pass *make_pass_m68k_sums (gcc::context *);
+ #if M68K_HONOR_TARGET_STRICT_ALIGNMENT
+ static bool m68k_return_in_memory (const_tree, const_tree);
+ #endif
+@@ -580,6 +582,10 @@
+ static void
+ m68k_option_override (void)
+ {
++  register_pass (make_pass_m68k_known_bits (g), PASS_POS_INSERT_BEFORE,
++		 "ce1", 1);
++  register_pass (make_pass_m68k_sums (g), PASS_POS_INSERT_BEFORE,
++		 "ira", 1);
+   register_pass (make_pass_m68k_early_exit (g), PASS_POS_INSERT_BEFORE,
+ 		 "pro_and_epilogue", 1);
+   register_pass (make_pass_m68k_autoinc (g), PASS_POS_INSERT_AFTER,
+@@ -9663,6 +9669,7 @@
+   void do_block (basic_block);
+   bool do_known ();
+   bool do_extend (basic_block);
++  bool do_loads (basic_block);
+   bool do_mask (basic_block);
+   bool do_clears (class loop *, hash_set<rtx_insn *> &);
+   bool do_copy_back (basic_block);
+@@ -9952,6 +9959,71 @@
+ 	}
+ }
+ 
++/* A byte or word that is only made to put it in a part of another register:
++
++     move.b (a0),d1 ; moveq #0,d0 ; move.b d1,d0
++
++   Load it there.  */
++
++bool
++pass_m68k_free_regs::do_loads (basic_block bb)
++{
++  rtx_insn *insn;
++  bool changed = false;
++
++  FOR_BB_INSNS (bb, insn)
++    {
++      if (!NONJUMP_INSN_P (insn) || GET_CODE (PATTERN (insn)) != SET
++	  || GET_CODE (SET_DEST (PATTERN (insn))) != STRICT_LOW_PART)
++	continue;
++      rtx y = XEXP (SET_DEST (PATTERN (insn)), 0);
++      rtx x = SET_SRC (PATTERN (insn));
++      if (!REG_P (x) || !REG_P (y) || REGNO (x) >= SP_REG
++	  || REGNO (x) == REGNO (y) || !m68k_usable_reg_p (REGNO (x))
++	  || !find_regno_note (insn, REG_DEAD, REGNO (x)))
++	continue;
++
++      rtx_insn *load = PREV_INSN (insn);
++      for (int i = 0; i < 8 && load != BB_HEAD (bb); load = PREV_INSN (load))
++	if (NONDEBUG_INSN_P (load))
++	  {
++	    if (!NONJUMP_INSN_P (load) || m68k_mentions_p (x, PATTERN (load)))
++	      break;
++	    i++;
++	  }
++      if (!NONJUMP_INSN_P (load) || GET_CODE (PATTERN (load)) != SET
++	  || RTX_FRAME_RELATED_P (load))
++	continue;
++      rtx dest = SET_DEST (PATTERN (load)), src = SET_SRC (PATTERN (load));
++      if (GET_CODE (dest) == STRICT_LOW_PART)
++	dest = XEXP (dest, 0);
++      if (!rtx_equal_p (dest, x) || m68k_mentions_p (x, src)
++	  || side_effects_p (src) || CONSTANT_P (src)
++	  || modified_between_p (src, load, insn)
++	  || !validate_change (insn, &SET_SRC (PATTERN (insn)),
++			       copy_rtx (src), false))
++	continue;
++      if (dump_file)
++	fprintf (dump_file, "insn %d loaded in insn %d\n", INSN_UID (load),
++		 INSN_UID (insn));
++      for (rtx_insn *i = NEXT_INSN (load); i != insn; i = NEXT_INSN (i))
++	if (DEBUG_BIND_INSN_P (i)
++	    && m68k_mentions_p (x, INSN_VAR_LOCATION_LOC (i)))
++	  {
++	    INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	    df_insn_rescan (i);
++	  }
++      remove_note (insn, find_regno_note (insn, REG_DEAD, REGNO (x)));
++      remove_reg_equal_equiv_notes (insn);
++      df_insn_rescan (insn);
++      delete_insn (load);
++      changed = true;
++    }
++  if (changed)
++    df_set_bb_dirty (bb);
++  return changed;
++}
++
+ /* Zero extension of a register is
+ 
+      moveq #0,X ; move.b Y,X    and often    move.l X,Y
+@@ -11334,6 +11406,12 @@
+     df_analyze ();
+   changed = false;
+   FOR_EACH_BB_FN (bb, cfun)
++    if (do_loads (bb))
++      changed = true;
++  if (changed)
++    df_analyze ();
++  changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
+     if (m68k_coalesce ().run (bb))
+       changed = true;
+   if (changed)
+@@ -11380,6 +11458,993 @@
+   return new pass_m68k_free_regs (ctxt);
+ }
+ 
++/* A pass that follows which bits of each register are known, over all paths.
++
++     hl.w = 0x8b00;			move.w #0x8b00,d2
++     hl.l = x;				move.b d0,d2
++     if (hl.w & 0x8000)			tst.w d2
++					jge .L2		never
++
++   GCC forgets what it knows about a register when only a part of it is
++   written.  It also learns from the jumps: after the jump the bits that it
++   tested are known, until another instruction changes them.  */
++
++namespace {
++
++/* The bits of a value that are always 0, and those that are always 1.  */
++
++struct m68k_bits
++{
++  unsigned HOST_WIDE_INT zero, one;
++};
++
++/* The same for the register REGNO.  Registers with the same SAME, if it is not
++   0, have the same value.  */
++
++struct m68k_reg_bits
++{
++  unsigned regno;
++  m68k_bits bits;
++  int same;
++};
++
++typedef vec<m68k_reg_bits> m68k_bits_state;
++
++const pass_data pass_data_m68k_known_bits =
++{
++  RTL_PASS, "m68k_known_bits", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
++  TODO_df_finish
++};
++
++class pass_m68k_known_bits : public rtl_opt_pass
++{
++public:
++  pass_m68k_known_bits (gcc::context *ctxt)
++    : rtl_opt_pass (pass_data_m68k_known_bits, ctxt) {}
++  bool gate (function *) final override
++    { return optimize > 0 && TUNE_68000_10 && !TARGET_COLDFIRE; }
++  unsigned int execute (function *) final override;
++
++private:
++  static bool mode_p (machine_mode mode)
++    { return (SCALAR_INT_MODE_P (mode)
++	      && GET_MODE_BITSIZE (as_a <scalar_int_mode> (mode)) <= 32); }
++  static bool reg_p (const_rtx x)
++    { return REG_P (x) && !HARD_REGISTER_P (x) && mode_p (GET_MODE (x)); }
++  static bool field_p (const_rtx, int *, unsigned HOST_WIDE_INT *);
++  static bool lowpart_p (const_rtx x)
++    { return (SUBREG_P (x) && mode_p (GET_MODE (x))
++	      && mode_p (GET_MODE (SUBREG_REG (x)))); }
++  m68k_bits value (const_rtx, machine_mode);
++  int compare (rtx_code, const_rtx, const_rtx);
++  void set (unsigned, m68k_bits, int);
++  void learn (const_rtx, machine_mode, m68k_bits);
++  void learn_jump (rtx_code, const_rtx, const_rtx);
++  void step (rtx_insn *);
++  void load (const m68k_bits_state &);
++  bool leave (edge);
++  bool simplify (rtx_insn *);
++  static void forget (rtx, const_rtx, void *);
++
++  /* What is known now, by register number, and the registers for which that
++     can be anything.  */
++  auto_vec<m68k_reg_bits> m_now;
++  auto_vec<unsigned> m_used;
++  auto_vec<bool> m_listed;
++  /* The same at the start of each block.  */
++  auto_vec<m68k_bits_state> m_in;
++  auto_vec<bool> m_seen, m_todo;
++};
++
++/* Set *SHIFT and *MASK to the place of the bits that the zero_extract or
++   sign_extract X takes from its operand.  */
++
++bool
++pass_m68k_known_bits::field_p (const_rtx x, int *shift,
++			       unsigned HOST_WIDE_INT *mask)
++{
++  machine_mode mode = GET_MODE (XEXP (x, 0));
++  if (!mode_p (mode) || !CONST_INT_P (XEXP (x, 1))
++      || !CONST_INT_P (XEXP (x, 2)))
++    return false;
++  int size = GET_MODE_BITSIZE (as_a <scalar_int_mode> (mode));
++  HOST_WIDE_INT len = INTVAL (XEXP (x, 1)), pos = INTVAL (XEXP (x, 2));
++  if (len < 1 || pos < 0 || len + pos > size)
++    return false;
++  *shift = BITS_BIG_ENDIAN ? size - len - pos : pos;
++  *mask = (HOST_WIDE_INT_1U << len) - 1;
++  return true;
++}
++
++/* What is known about X, which has mode MODE if it is a constant.  */
++
++m68k_bits
++pass_m68k_known_bits::value (const_rtx x, machine_mode mode)
++{
++  m68k_bits none = { 0, 0 }, r = none, a, b;
++  if (GET_MODE (x) != VOIDmode)
++    mode = GET_MODE (x);
++  if (!mode_p (mode))
++    return none;
++  unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode), mask;
++  int size = GET_MODE_BITSIZE (as_a <scalar_int_mode> (mode)), n;
++  rtx_code code = GET_CODE (x);
++
++  switch (code)
++    {
++    case CONST_INT:
++      r.one = UINTVAL (x) & all;
++      r.zero = ~UINTVAL (x) & all;
++      return r;
++
++    case REG:
++      return reg_p (x) ? m_now[REGNO (x)].bits : none;
++
++    case SUBREG:
++      if (!lowpart_p (x))
++	return none;
++      a = value (SUBREG_REG (x), VOIDmode);
++      if (!paradoxical_subreg_p (x))
++	{
++	  n = subreg_lsb (x).to_constant ();
++	  a.zero >>= n, a.one >>= n;
++	}
++      r.zero = a.zero & all;
++      r.one = a.one & all;
++      return r;
++
++    case NOT:
++      a = value (XEXP (x, 0), mode);
++      r.zero = a.one, r.one = a.zero;
++      return r;
++
++    case AND:
++      a = value (XEXP (x, 0), mode), b = value (XEXP (x, 1), mode);
++      r.zero = a.zero | b.zero, r.one = a.one & b.one;
++      return r;
++
++    case IOR:
++      a = value (XEXP (x, 0), mode), b = value (XEXP (x, 1), mode);
++      r.zero = a.zero & b.zero, r.one = a.one | b.one;
++      return r;
++
++    case XOR:
++      a = value (XEXP (x, 0), mode), b = value (XEXP (x, 1), mode);
++      r.zero = (a.zero & b.zero) | (a.one & b.one);
++      r.one = (a.zero & b.one) | (a.one & b.zero);
++      return r;
++
++    case NEG:
++    case MINUS:
++    case PLUS:
++      {
++	unsigned HOST_WIDE_INT carry = code != PLUS;
++	if (code == NEG)
++	  a = value (const0_rtx, mode), b = value (XEXP (x, 0), mode);
++	else
++	  a = value (XEXP (x, 0), mode), b = value (XEXP (x, 1), mode);
++	if (code != PLUS)
++	  std::swap (b.zero, b.one);
++	/* The largest and the smallest sum.  A bit of the sum is known when
++	   both bits and the carry are.  */
++	unsigned HOST_WIDE_INT high
++	  = ((~a.zero & all) + (~b.zero & all) + carry) & all;
++	unsigned HOST_WIDE_INT low = (a.one + b.one + carry) & all;
++	unsigned HOST_WIDE_INT no_carry = ~(high ^ a.zero ^ b.zero) & all;
++	unsigned HOST_WIDE_INT with_carry = low ^ a.one ^ b.one;
++	mask = ((a.zero | a.one) & (b.zero | b.one)
++		& (no_carry | with_carry));
++	r.zero = ~high & mask;
++	r.one = low & mask;
++	return r;
++      }
++
++    case MULT:
++      a = value (XEXP (x, 0), mode), b = value (XEXP (x, 1), mode);
++      {
++	unsigned HOST_WIDE_INT high = (~a.zero & all) * (~b.zero & all);
++	if (high <= all)
++	  r.zero = all & ~(high ? (HOST_WIDE_INT_1U
++				   << (floor_log2 (high) + 1)) - 1 : 0);
++      }
++      return r;
++
++    case ASHIFT:
++    case LSHIFTRT:
++    case ASHIFTRT:
++    case ROTATE:
++    case ROTATERT:
++      if (!CONST_INT_P (XEXP (x, 1)) || !IN_RANGE (INTVAL (XEXP (x, 1)), 0,
++						 size - 1))
++	return none;
++      n = INTVAL (XEXP (x, 1));
++      a = value (XEXP (x, 0), mode);
++      if (n == 0)
++	return a;
++      if (code == ROTATERT)
++	n = size - n;
++      if (code == ASHIFT)
++	{
++	  r.zero = ((a.zero << n) | ((HOST_WIDE_INT_1U << n) - 1)) & all;
++	  r.one = (a.one << n) & all;
++	}
++      else if (code == ROTATE || code == ROTATERT)
++	{
++	  r.zero = ((a.zero << n) | (a.zero >> (size - n))) & all;
++	  r.one = ((a.one << n) | (a.one >> (size - n))) & all;
++	}
++      else
++	{
++	  mask = all & ~(all >> n);
++	  r.zero = a.zero >> n;
++	  r.one = a.one >> n;
++	  if (code == LSHIFTRT || (a.zero >> (size - 1)))
++	    r.zero |= mask;
++	  else if (a.one >> (size - 1))
++	    r.one |= mask;
++	}
++      return r;
++
++    case TRUNCATE:
++      a = value (XEXP (x, 0), VOIDmode);
++      r.zero = a.zero & all, r.one = a.one & all;
++      return r;
++
++    case ZERO_EXTEND:
++    case SIGN_EXTEND:
++      if (!mode_p (GET_MODE (XEXP (x, 0))))
++	return none;
++      r = value (XEXP (x, 0), VOIDmode);
++      mask = GET_MODE_MASK (GET_MODE (XEXP (x, 0)));
++      if (code == ZERO_EXTEND || (r.zero & (mask ^ (mask >> 1))))
++	r.zero |= all & ~mask;
++      else if (r.one & (mask ^ (mask >> 1)))
++	r.one |= all & ~mask;
++      return r;
++
++    case ZERO_EXTRACT:
++      if (!field_p (x, &n, &mask))
++	return none;
++      a = value (XEXP (x, 0), VOIDmode);
++      r.zero = ((a.zero >> n) & mask) | (all & ~mask);
++      r.one = (a.one >> n) & mask;
++      return r;
++
++    case IF_THEN_ELSE:
++      a = value (XEXP (x, 1), mode), b = value (XEXP (x, 2), mode);
++      r.zero = a.zero & b.zero, r.one = a.one & b.one;
++      return r;
++
++    default:
++      if (COMPARISON_P (x))
++	{
++	  n = compare (code, XEXP (x, 0), XEXP (x, 1));
++	  if (n >= 0)
++	    return value (n ? GEN_INT (STORE_FLAG_VALUE) : const0_rtx, mode);
++	}
++      return none;
++    }
++}
++
++/* Return 1 if the comparison CODE of X and Y is always true, 0 if it never is,
++   and -1 if that is not known.  */
++
++int
++pass_m68k_known_bits::compare (rtx_code code, const_rtx x, const_rtx y)
++{
++  machine_mode mode = GET_MODE (x);
++  if (mode == VOIDmode)
++    mode = GET_MODE (y);
++  if (!mode_p (mode) || side_effects_p (x) || side_effects_p (y))
++    return -1;
++
++  unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode), sign = all ^ (all >> 1);
++  m68k_bits a = value (x, mode), b = value (y, mode);
++
++  if (code == EQ || code == NE)
++    {
++      if ((a.zero & b.one) | (a.one & b.zero))
++	return code == NE;
++      if ((a.zero | a.one) == all && (b.zero | b.one) == all)
++	return code == EQ;
++      return -1;
++    }
++
++  /* With the sign bit changed, signed numbers have the order of unsigned
++     ones.  */
++  if (code == LT || code == LE || code == GT || code == GE)
++    {
++      m68k_bits c = a, d = b;
++      a.zero = (c.zero & ~sign) | (c.one & sign);
++      a.one = (c.one & ~sign) | (c.zero & sign);
++      b.zero = (d.zero & ~sign) | (d.one & sign);
++      b.one = (d.one & ~sign) | (d.zero & sign);
++    }
++  else if (code != LTU && code != LEU && code != GTU && code != GEU)
++    return -1;
++  if (code == GT || code == GE || code == GTU || code == GEU)
++    {
++      std::swap (a, b);
++      code = code == GT || code == GTU ? LTU : LEU;
++    }
++  bool less = code == LT || code == LTU;
++  unsigned HOST_WIDE_INT amin = a.one, amax = ~a.zero & all;
++  unsigned HOST_WIDE_INT bmin = b.one, bmax = ~b.zero & all;
++  if (less ? amax < bmin : amax <= bmin)
++    return 1;
++  if (less ? amin >= bmax : amin > bmax)
++    return 0;
++  return -1;
++}
++
++/* From now on BITS is what is known about register REGNO.  */
++
++void
++pass_m68k_known_bits::set (unsigned regno, m68k_bits bits, int same)
++{
++  if (!m_listed[regno])
++    {
++      m_listed[regno] = true;
++      m_used.safe_push (regno);
++    }
++  m_now[regno].bits = bits;
++  m_now[regno].same = same;
++}
++
++/* X, of mode MODE, has the bits BITS, in addition to what was known before.  */
++
++void
++pass_m68k_known_bits::learn (const_rtx x, machine_mode mode, m68k_bits bits)
++{
++  int n;
++  unsigned HOST_WIDE_INT mask;
++  if (GET_MODE (x) != VOIDmode)
++    mode = GET_MODE (x);
++  if (!mode_p (mode) || (bits.zero | bits.one) == 0)
++    return;
++
++  switch (GET_CODE (x))
++    {
++    case REG:
++      if (reg_p (x))
++	{
++	  int same = m_now[REGNO (x)].same;
++	  m68k_bits now = m_now[REGNO (x)].bits;
++	  now.zero |= bits.zero, now.one |= bits.one;
++	  set (REGNO (x), now, same);
++	  if (same)
++	    for (unsigned r : m_used)
++	      if (m_now[r].same == same)
++		m_now[r].bits = now;
++	}
++      break;
++
++    case SUBREG:
++      if (!lowpart_p (x))
++	break;
++      if (paradoxical_subreg_p (x))
++	{
++	  mask = GET_MODE_MASK (GET_MODE (SUBREG_REG (x)));
++	  bits.zero &= mask, bits.one &= mask;
++	}
++      else
++	{
++	  n = subreg_lsb (x).to_constant ();
++	  bits.zero <<= n, bits.one <<= n;
++	}
++      learn (SUBREG_REG (x), VOIDmode, bits);
++      break;
++
++    case ZERO_EXTEND:
++    case SIGN_EXTEND:
++      mask = GET_MODE_MASK (GET_MODE (XEXP (x, 0)));
++      bits.zero &= mask, bits.one &= mask;
++      learn (XEXP (x, 0), VOIDmode, bits);
++      break;
++
++    case ZERO_EXTRACT:
++      if (!field_p (x, &n, &mask))
++	break;
++      bits.zero = (bits.zero & mask) << n;
++      bits.one = (bits.one & mask) << n;
++      learn (XEXP (x, 0), VOIDmode, bits);
++      break;
++
++    case AND:
++    case IOR:
++      if (!CONST_INT_P (XEXP (x, 1)))
++	break;
++      mask = UINTVAL (XEXP (x, 1));
++      if (GET_CODE (x) == AND)
++	bits.zero &= mask;
++      else
++	bits.one &= ~mask;
++      learn (XEXP (x, 0), mode, bits);
++      break;
++
++    default:
++      break;
++    }
++}
++
++/* The comparison CODE of X and Y was true.  */
++
++void
++pass_m68k_known_bits::learn_jump (rtx_code code, const_rtx x, const_rtx y)
++{
++  machine_mode mode = GET_MODE (x);
++  if (!mode_p (mode) || !CONST_INT_P (y) || side_effects_p (x))
++    return;
++  unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode), sign = all ^ (all >> 1);
++  unsigned HOST_WIDE_INT c = UINTVAL (y) & all;
++  bool negative = INTVAL (y) < 0;
++  m68k_bits bits = { 0, 0 };
++
++  switch (code)
++    {
++    case EQ:
++      bits.zero = ~c & all, bits.one = c;
++      break;
++    case NE:
++      if (c == 0)
++	{
++	  /* Only one bit can make it different from 0.  */
++	  unsigned HOST_WIDE_INT rest = ~value (x, mode).zero & all;
++	  if (pow2p_hwi (rest))
++	    bits.one = rest;
++	}
++      break;
++    case LT:
++      if (negative || c == 0)
++	bits.one = sign;
++      break;
++    case LE:
++      if (negative)
++	bits.one = sign;
++      break;
++    case GE:
++      if (!negative)
++	bits.zero = sign;
++      break;
++    case GT:
++      if (!negative || c == all)
++	bits.zero = sign;
++      break;
++    case LTU:
++    case LEU:
++      if (code == LTU && c-- == 0)
++	break;
++      bits.zero = all & ~(c ? (HOST_WIDE_INT_1U
++			       << (floor_log2 (c) + 1)) - 1 : 0);
++      break;
++    case GTU:
++    case GEU:
++      /* The ones that C starts with.  */
++      for (unsigned HOST_WIDE_INT bit = sign; bit & c; bit >>= 1)
++	bits.one |= bit;
++      break;
++    default:
++      break;
++    }
++  learn (x, mode, bits);
++}
++
++/* For note_stores: DEST is written.  */
++
++void
++pass_m68k_known_bits::forget (rtx dest, const_rtx, void *data)
++{
++  pass_m68k_known_bits *pass = (pass_m68k_known_bits *) data;
++  while (GET_CODE (dest) == STRICT_LOW_PART || SUBREG_P (dest)
++	 || GET_CODE (dest) == ZERO_EXTRACT)
++    dest = XEXP (dest, 0);
++  if (reg_p (dest))
++    pass->set (REGNO (dest), m68k_bits { 0, 0 }, 0);
++}
++
++/* Go over INSN.  */
++
++void
++pass_m68k_known_bits::step (rtx_insn *insn)
++{
++  auto_vec<m68k_reg_bits, 4> news;
++  rtx pattern = PATTERN (insn);
++  int n = GET_CODE (pattern) == PARALLEL ? XVECLEN (pattern, 0) : 1;
++
++  if (GET_CODE (pattern) == SET || GET_CODE (pattern) == PARALLEL)
++    for (int i = 0; i < n; i++)
++      {
++	rtx x = (GET_CODE (pattern) == PARALLEL ? XVECEXP (pattern, 0, i)
++		 : pattern);
++	if (GET_CODE (x) != SET)
++	  continue;
++	rtx dest = SET_DEST (x), src = SET_SRC (x);
++	bool strict = GET_CODE (dest) == STRICT_LOW_PART;
++	if (strict)
++	  dest = XEXP (dest, 0);
++	m68k_reg_bits to = { 0, { 0, 0 }, 0 };
++	if (reg_p (dest))
++	  {
++	    to.regno = REGNO (dest);
++	    to.bits = value (src, GET_MODE (dest));
++	    if (reg_p (src) && GET_MODE (src) == GET_MODE (dest)
++		&& REGNO (src) != REGNO (dest) && n == 1)
++	      {
++		int same = m_now[REGNO (src)].same;
++		if (!same)
++		  {
++		    /* These were the same as the source the last time.  */
++		    same = INSN_UID (insn);
++		    for (unsigned r : m_used)
++		      if (m_now[r].same == same)
++			m_now[r].same = 0;
++		    set (REGNO (src), m_now[REGNO (src)].bits, same);
++		  }
++		to.same = same;
++	      }
++	  }
++	else if ((lowpart_p (dest) && reg_p (SUBREG_REG (dest))
++		  && !paradoxical_subreg_p (dest))
++		 || (GET_CODE (dest) == ZERO_EXTRACT
++		     && reg_p (XEXP (dest, 0))))
++	  {
++	    /* A part of the register, the rest stays the same.  Without
++	       strict_low_part the rest is undefined.  */
++	    int shift;
++	    unsigned HOST_WIDE_INT mask;
++	    m68k_bits part;
++	    if (SUBREG_P (dest))
++	      {
++		shift = subreg_lsb (dest).to_constant ();
++		mask = GET_MODE_MASK (GET_MODE (dest));
++		part = value (src, GET_MODE (dest));
++	      }
++	    else
++	      {
++		if (!field_p (dest, &shift, &mask))
++		  continue;
++		part = value (src, GET_MODE (XEXP (dest, 0)));
++		strict = true;
++	      }
++	    to.regno = REGNO (XEXP (dest, 0));
++	    if (strict)
++	      {
++		to.bits = m_now[to.regno].bits;
++		to.bits.zero &= ~(mask << shift);
++		to.bits.one &= ~(mask << shift);
++	      }
++	    to.bits.zero |= (part.zero & mask) << shift;
++	    to.bits.one |= (part.one & mask) << shift;
++	  }
++	else
++	  continue;
++	news.safe_push (to);
++      }
++
++  note_stores (insn, forget, this);
++  for (rtx note = REG_NOTES (insn); note; note = XEXP (note, 1))
++    if (REG_NOTE_KIND (note) == REG_INC)
++      forget (XEXP (note, 0), NULL_RTX, this);
++  for (unsigned i = 0; i < news.length (); i++)
++    {
++      /* Two parts of one register.  */
++      bool twice = false;
++      for (unsigned j = 0; j < news.length (); j++)
++	if (i != j && news[i].regno == news[j].regno)
++	  twice = true;
++      if (!twice)
++	set (news[i].regno, news[i].bits, news[i].same);
++    }
++}
++
++/* Start with STATE.  */
++
++void
++pass_m68k_known_bits::load (const m68k_bits_state &state)
++{
++  for (unsigned r : m_used)
++    {
++      m_listed[r] = false;
++      m_now[r].bits = m68k_bits { 0, 0 };
++      m_now[r].same = 0;
++    }
++  m_used.truncate (0);
++  for (const m68k_reg_bits &x : state)
++    set (x.regno, x.bits, x.same);
++}
++
++/* What is known now is true on the edge E.  Combine that with the other ways to
++   that block, and return true if that changes something.  */
++
++bool
++pass_m68k_known_bits::leave (edge e)
++{
++  int to = e->dest->index;
++  bitmap live = df_get_live_in (e->dest);
++
++  for (unsigned r : m_used)
++    if (m_now[r].bits.zero & m_now[r].bits.one)
++      return false;	/* That never happens.  */
++  if (!m_seen[to])
++    {
++      m_seen[to] = true;
++      for (unsigned r : m_used)
++	if ((m_now[r].bits.zero | m_now[r].bits.one | m_now[r].same)
++	    && bitmap_bit_p (live, r))
++	  m_in[to].safe_push (m_now[r]);
++      return true;
++    }
++
++  bool changed = false;
++  unsigned n = 0;
++  for (m68k_reg_bits x : m_in[to])
++    {
++      m68k_reg_bits y = x;
++      const m68k_reg_bits &now = m_now[x.regno];
++      y.bits.zero &= now.bits.zero;
++      y.bits.one &= now.bits.one;
++      if (y.same != now.same)
++	y.same = 0;
++      if (y.bits.zero != x.bits.zero || y.bits.one != x.bits.one
++	  || y.same != x.same)
++	changed = true;
++      if (y.bits.zero | y.bits.one | y.same)
++	m_in[to][n++] = y;
++    }
++  m_in[to].truncate (n);
++  return changed;
++}
++
++/* Use what is known for INSN, which is not a jump.  */
++
++bool
++pass_m68k_known_bits::simplify (rtx_insn *insn)
++{
++  rtx set = single_set (insn);
++  if (!set || !NONJUMP_INSN_P (insn) || side_effects_p (SET_SRC (set)))
++    return false;
++  rtx src = SET_SRC (set), dest = SET_DEST (set);
++  if (!reg_p (dest) || CONSTANT_P (src) || REG_P (src))
++    return false;
++
++  machine_mode mode = GET_MODE (dest);
++  unsigned HOST_WIDE_INT all = GET_MODE_MASK (mode);
++  m68k_bits bits = value (src, mode);
++  rtx to = NULL_RTX;
++  if ((bits.zero | bits.one) == all)
++    to = gen_int_mode (bits.one, mode);
++  else if ((GET_CODE (src) == AND || GET_CODE (src) == IOR)
++	   && CONST_INT_P (XEXP (src, 1)) && REG_P (XEXP (src, 0)))
++    {
++      unsigned HOST_WIDE_INT c = UINTVAL (XEXP (src, 1)) & all;
++      bits = value (XEXP (src, 0), mode);
++      if (GET_CODE (src) == AND ? (bits.zero | c) == all : (c & ~bits.one) == 0)
++	to = XEXP (src, 0);
++    }
++  if (!to || !validate_change (insn, &SET_SRC (set), to, 0))
++    return false;
++  if (rtx note = find_reg_equal_equiv_note (insn))
++    if (CONST_INT_P (to))
++      remove_note (insn, note);
++  if (dump_file)
++    fprintf (dump_file, "insn %d simplified\n", INSN_UID (insn));
++  return true;
++}
++
++unsigned int
++pass_m68k_known_bits::execute (function *)
++{
++  if (cfun->calls_setjmp || cfun->has_nonlocal_label)
++    return 0;
++  df_analyze ();
++
++  unsigned regs = max_reg_num (), blocks = last_basic_block_for_fn (cfun);
++  m_now.safe_grow_cleared (regs, true);
++  m_listed.safe_grow_cleared (regs, true);
++  for (unsigned r = 0; r < regs; r++)
++    m_now[r].regno = r;
++  m_in.safe_grow_cleared (blocks, true);
++  m_seen.safe_grow_cleared (blocks, true);
++  m_todo.safe_grow_cleared (blocks, true);
++
++  auto_vec<int> order;
++  order.safe_grow (n_basic_blocks_for_fn (cfun), true);
++  int n = pre_and_rev_post_order_compute (NULL, order.address (), false);
++  edge e;
++  edge_iterator ei;
++  basic_block bb;
++
++  FOR_EACH_EDGE (e, ei, ENTRY_BLOCK_PTR_FOR_FN (cfun)->succs)
++    m_seen[e->dest->index] = m_todo[e->dest->index] = true;
++
++  /* It only gets less, so this ends.  */
++  bool changed = true;
++  while (changed)
++    {
++      changed = false;
++      for (int i = 0; i < n; i++)
++	{
++	  bb = BASIC_BLOCK_FOR_FN (cfun, order[i]);
++	  if (!m_todo[bb->index])
++	    continue;
++	  m_todo[bb->index] = false;
++	  load (m_in[bb->index]);
++	  rtx_insn *insn;
++	  FOR_BB_INSNS (bb, insn)
++	    if (NONDEBUG_INSN_P (insn))
++	      step (insn);
++
++	  rtx_insn *jump = BB_END (bb);
++	  rtx cond = NULL_RTX;
++	  edge taken = NULL;
++	  if (any_condjump_p (jump) && onlyjump_p (jump)
++	      && EDGE_COUNT (bb->succs) == 2)
++	    {
++	      rtx src = SET_SRC (pc_set (jump));
++	      cond = XEXP (src, 0);
++	      taken = BRANCH_EDGE (bb);
++	    }
++	  int known = -1;
++	  bool reversed = false;
++	  if (cond && COMPARISON_P (cond))
++	    {
++	      reversed = XEXP (SET_SRC (pc_set (jump)), 1) == pc_rtx;
++	      known = compare (GET_CODE (cond), XEXP (cond, 0),
++			       XEXP (cond, 1));
++	    }
++	  else
++	    cond = NULL_RTX;
++
++	  m68k_bits_state old = vNULL;
++	  if (cond)
++	    for (unsigned r : m_used)
++	      old.safe_push (m_now[r]);
++	  FOR_EACH_EDGE (e, ei, bb->succs)
++	    {
++	      if (e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun))
++		continue;
++	      if (cond)
++		{
++		  bool yes = (e == taken) != reversed;
++		  if (known >= 0 && yes != (known == 1))
++		    continue;
++		  load (old);
++		  rtx_code code = GET_CODE (cond);
++		  if (!yes)
++		    code = reverse_condition (code);
++		  learn_jump (code, XEXP (cond, 0), XEXP (cond, 1));
++		}
++	      else if (e->flags & EDGE_COMPLEX)
++		load (vNULL);
++	      if (leave (e))
++		m_todo[e->dest->index] = changed = true;
++	    }
++	  old.release ();
++	}
++    }
++
++  /* Now use it.  */
++  bool cleanup = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    {
++      if (!m_seen[bb->index])
++	continue;
++      load (m_in[bb->index]);
++      rtx_insn *insn, *next;
++      FOR_BB_INSNS_SAFE (bb, insn, next)
++	if (NONDEBUG_INSN_P (insn))
++	  {
++	    simplify (insn);
++	    step (insn);
++	  }
++      rtx_insn *jump = BB_END (bb);
++      if (!any_condjump_p (jump) || !onlyjump_p (jump)
++	  || EDGE_COUNT (bb->succs) != 2)
++	continue;
++      rtx src = SET_SRC (pc_set (jump)), cond = XEXP (src, 0);
++      if (!COMPARISON_P (cond))
++	continue;
++      int known = compare (GET_CODE (cond), XEXP (cond, 0), XEXP (cond, 1));
++      if (known < 0)
++	continue;
++      bool jumps = (known == 1) != (XEXP (src, 1) == pc_rtx);
++      if (dump_file)
++	fprintf (dump_file, "jump %d %s\n", INSN_UID (jump),
++		 jumps ? "always" : "never");
++      remove_edge (jumps ? FALLTHRU_EDGE (bb) : BRANCH_EDGE (bb));
++      delete_insn (jump);
++      single_succ_edge (bb)->flags = EDGE_FALLTHRU;
++      single_succ_edge (bb)->probability = profile_probability::always ();
++      cleanup = true;
++    }
++
++  for (m68k_bits_state &x : m_in)
++    x.release ();
++  m_now.release ();
++  m_used.release ();
++  m_listed.release ();
++  m_in.release ();
++  m_seen.release ();
++  m_todo.release ();
++  if (cleanup)
++    {
++      free_dominance_info (CDI_DOMINATORS);
++      cleanup_cfg (CLEANUP_CFG_CHANGED);
++    }
++  return 0;
++}
++
++} // anon namespace
++
++static rtl_opt_pass *
++make_pass_m68k_known_bits (gcc::context *ctxt)
++{
++  return new pass_m68k_known_bits (ctxt);
++}
++
++/* A pass that makes one register of the sums in
++
++     a += p[0];				moveq #0,d0
++     a += p[1];				move.b (a0)+,d0
++     a += p[2];				add.l d0,d1
++					move.b (a0)+,d0
++					add.l d0,d1
++
++   Each of them is a register of its own for the register allocator.  It can
++   also add A to the byte, and then it has to clear a register for the next
++   byte.  */
++
++namespace {
++
++const pass_data pass_data_m68k_sums =
++{
++  RTL_PASS, "m68k_sums", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
++  TODO_df_finish
++};
++
++class pass_m68k_sums : public rtl_opt_pass
++{
++public:
++  pass_m68k_sums (gcc::context *ctxt)
++    : rtl_opt_pass (pass_data_m68k_sums, ctxt) {}
++  bool gate (function *) final override
++    { return optimize > 0 && TUNE_68000_10 && !TARGET_COLDFIRE; }
++  unsigned int execute (function *) final override;
++
++private:
++  static bool join (basic_block, rtx_insn *);
++};
++
++/* If INSN adds an extended number to a register that is not used after it, put
++   the sum in the same register.  */
++
++bool
++pass_m68k_sums::join (basic_block bb, rtx_insn *insn)
++{
++  rtx set = single_set (insn);
++  if (!set || GET_CODE (SET_SRC (set)) != PLUS
++      || GET_MODE (SET_DEST (set)) != SImode)
++    return false;
++  rtx sum = SET_DEST (set);
++  rtx part = XEXP (SET_SRC (set), 0), old = XEXP (SET_SRC (set), 1);
++  auto extended_p = [] (rtx x)
++    {
++      if (!REG_P (x) || HARD_REGISTER_P (x)
++	  || DF_REG_DEF_COUNT (REGNO (x)) != 1)
++	return false;
++      df_ref def = DF_REG_DEF_CHAIN (REGNO (x));
++      rtx from = (DF_REF_INSN_INFO (def) ? single_set (DF_REF_INSN (def))
++		  : NULL_RTX);
++      return from && GET_CODE (SET_SRC (from)) == ZERO_EXTEND;
++    };
++  if (!extended_p (part))
++    std::swap (part, old);
++  if (!extended_p (part) || extended_p (old)
++      || !REG_P (sum) || !REG_P (old)
++      || HARD_REGISTER_P (sum) || HARD_REGISTER_P (old)
++      || REGNO (sum) == REGNO (old)
++      || DF_REG_DEF_COUNT (REGNO (sum)) != 1
++      || !find_regno_note (insn, REG_DEAD, REGNO (old))
++      || REGNO_REG_SET_P (df_get_live_out (bb), REGNO (sum)))
++    return false;
++
++  /* SUM is only used in this block, before OLD gets another value.  */
++  unsigned uses = 0;
++  rtx_insn *last = NULL;
++  for (rtx_insn *i = NEXT_INSN (insn); i != NEXT_INSN (BB_END (bb));
++       i = NEXT_INSN (i))
++    if (NONDEBUG_INSN_P (i))
++      {
++	df_ref use;
++	FOR_EACH_INSN_USE (use, i)
++	  if (DF_REF_REGNO (use) == REGNO (sum))
++	    {
++	      uses++;
++	      last = i;
++	    }
++	if (find_regno_note (i, REG_DEAD, REGNO (sum)))
++	  break;
++	if (reg_set_p (old, i))
++	  return false;
++      }
++  if (!last)
++    return false;
++  unsigned all = 0;
++  for (df_ref use = DF_REG_USE_CHAIN (REGNO (sum)); use;
++       use = DF_REF_NEXT_REG (use))
++    if (DF_REF_INSN_INFO (use) && NONDEBUG_INSN_P (DF_REF_INSN (use)))
++      all++;
++  if (uses != all)
++    return false;
++
++  validate_change (insn, &SET_DEST (set), old, true);
++  for (rtx_insn *i = NEXT_INSN (insn);; i = NEXT_INSN (i))
++    {
++      if (INSN_P (i))
++	validate_replace_rtx_group (sum, old, i);
++      if (i == last)
++	break;
++    }
++  if (!apply_change_group ())
++    return false;
++
++  if (dump_file)
++    fprintf (dump_file, "insn %d: register %u is %u\n", INSN_UID (insn),
++	     REGNO (sum), REGNO (old));
++  remove_reg_equal_equiv_notes (insn);
++  if (rtx note = find_regno_note (insn, REG_DEAD, REGNO (old)))
++    remove_note (insn, note);
++  for (rtx_insn *i = NEXT_INSN (insn);; i = NEXT_INSN (i))
++    {
++      if (NONDEBUG_INSN_P (i))
++	{
++	  if (rtx note = find_reg_equal_equiv_note (i))
++	    if (reg_mentioned_p (sum, XEXP (note, 0)))
++	      remove_note (i, note);
++	  if (rtx note = find_regno_note (i, REG_DEAD, REGNO (sum)))
++	    XEXP (note, 0) = old;
++	}
++      if (i == last)
++	break;
++    }
++  /* What a debugger wants to know after that.  */
++  df_ref next;
++  for (df_ref use = DF_REG_USE_CHAIN (REGNO (sum)); use; use = next)
++    {
++      next = DF_REF_NEXT_REG (use);
++      if (DF_REF_INSN_INFO (use) && DEBUG_BIND_INSN_P (DF_REF_INSN (use)))
++	{
++	  rtx_insn *i = DF_REF_INSN (use);
++	  INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	  df_insn_rescan (i);
++	  next = DF_REG_USE_CHAIN (REGNO (sum));
++	}
++    }
++  return true;
++}
++
++unsigned int
++pass_m68k_sums::execute (function *)
++{
++  basic_block bb;
++  rtx_insn *insn;
++  df_note_add_problem ();
++  df_analyze ();
++  FOR_EACH_BB_FN (bb, cfun)
++    FOR_BB_INSNS (bb, insn)
++      if (NONJUMP_INSN_P (insn))
++	join (bb, insn);
++  return 0;
++}
++
++} // anon namespace
++
++static rtl_opt_pass *
++make_pass_m68k_sums (gcc::context *ctxt)
++{
++  return new pass_m68k_sums (ctxt);
++}
++
+ /* A pass that helps a function to return before it saves registers.
+ 
+      f:	movem.l d2-d7,-(sp)		f:	tst.b (a0)
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -7589,6 +7589,25 @@
+   operands[3] = adjust_address (operands[1], QImode, 0);
+ })
+ 
++;; The same as the next one, for a part that was loaded just before it: load it
++;; into the free register.
++(define_mode_iterator LOADPART [QI HI])
++
++(define_peephole2
++  [(match_scratch:SI 3 "d")
++   (set (strict_low_part (match_operand:LOADPART 0 "register_operand" ""))
++	(match_operand:LOADPART 1 "memory_operand" ""))
++   (set (match_operand:SI 2 "register_operand" "")
++	(and:SI (match_dup 2) (match_operand:SI 4 "const_int_operand" "")))]
++  "TUNE_68000_10
++   && DATA_REG_P (operands[2])
++   && REGNO (operands[2]) == REGNO (operands[0])
++   && INTVAL (operands[4]) == GET_MODE_MASK (<MODE>mode)"
++  [(set (match_dup 3) (const_int 0))
++   (set (strict_low_part (match_dup 5)) (match_dup 1))
++   (set (match_dup 2) (match_dup 3))]
++  "operands[5] = gen_lowpart (<MODE>mode, operands[3]);")
++
+ ;; Clear the high part with a free register: 12 cycles, and mostly the move
+ ;; back goes away as well.  and.l takes 16.
+ (define_peephole2

@@ -1,6 +1,6 @@
 # Handover, 30 December 2026
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 20. Patches 15 to 17 fix seven wrong-code bugs of GCC
+The compiler works and is installed in `toolchain/`, with patches 01 to 21. Patches 15 to 17 fix seven wrong-code bugs of GCC
 itself. All games except StarWars are built with the installed compiler.
 Other programs should be built again.
 
@@ -14,13 +14,13 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 | Program | Our GCC | rg-cc 0.12.59 | Difference |
 |---|--:|--:|--:|
 | CoreMark, 10 rounds | 27,439,146 | 30,996,514 | -11.5% |
-| zlib, compressing 100,000 bytes | 174,610,032 | 233,696,134 | -25.3% |
-| zlib, decompressing them | 18,217,202 | 20,644,696 | -11.8% |
-| Doom8088ST, 128 pictures | 327,278,864 | 378,854,986 | -13.6% |
+| zlib, compressing 100,000 bytes | 174,347,944 | 233,696,134 | -25.4% |
+| zlib, decompressing them | 17,783,590 | 20,644,696 | -13.9% |
+| Doom8088ST, 128 pictures | 327,077,612 | 378,854,986 | -13.7% |
 
 In the games: the C code of Galaga takes about 53,600 cycles per game step (54,282 before patch 14), Pheonix 10,518 to 10,815.
 
-| Game | Built with patches 01 to 20 | Tested by running |
+| Game | Built with patches 01 to 21 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
@@ -47,13 +47,15 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
    | not needed | 18 | the crash is reported as [PR 127300](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=127300), with `-O1 -fext-dce`. It also happens at `-O2`: `bench/fuzz64.py 994103` |
    | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
 
-4. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. Do not go on with saving
+4. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. `build/work/dead.py all 20 <folder>`
+   lists instructions whose result is not needed: about 2% in the games. Tried without success: register pairs of the Z80 as plain
+   numbers (Galaga 9% slower), and `window + best_len` outside the loop of zlib (0.8% in zlib, nothing elsewhere). Do not go on with saving
    registers: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
 
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r18a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r19a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
@@ -62,33 +64,33 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r17b` in it is
-the installed compiler, with patches 01 to 20, to compare with. The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r18a`:
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r18l` in it is
+the installed compiler, with patches 01 to 21, to compare with. The user wants at most 4 cores in use for tests, all of them
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r19a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r18a r17b 1020000` | **All of the checks below**, on 4 cores, results in `build/work/cr18a`. Use a new seed every time |
-| `bash build/work/chk.sh r18a r17b 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r18a -B$PWD/opt/r18a/` | Galaga in Hatari. `galdyn/r18a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r18a -B$PWD/build/work/opt/r18a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r18a` | Code of all games in `as/r18a`. Use it with `bench/saved.py`, and `diff -rq` it with `as/r17b` to see if a change affects the games |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r18a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r18a $PWD/build/work/opt/w18a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `bash build/work/fullchk.sh r19a r18l 1020000` | **All of the checks below**, on 4 cores, results in `build/work/cr19a`. Use a new seed every time |
+| `bash build/work/chk.sh r19a r18l 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r19a -B$PWD/opt/r19a/` | Galaga in Hatari. `galdyn/r19a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r19a -B$PWD/build/work/opt/r19a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r19a` | Code of all games in `as/r19a`. Use it with `bench/saved.py`, and `diff -rq` it with `as/r18l` to see if a change affects the games |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r19a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r19a $PWD/build/work/opt/w18a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 
 `build/work/opt/w18a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
-Run `fuzz.sh` with all five generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py` and `fuzzfind.py`. All of
+Run `fuzz.sh` with all six generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py` and `fuzzbits.py`. All of
 them have to give 0 differences. They also test `-O1`, where fewer passes run after ours: a mistake there only showed at that level.
 
 ## What went wrong before
 
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
   add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py`,
-  `fuzzexit.py`, `fuzzcopy.py` and `fuzzfind.py`. The original GCC has to agree with itself on every new generator first.
+  `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py` and `fuzzbits.py`. The original GCC has to agree with itself on every new generator first.
 - **Look at GCC's list of open m68k bugs** now and then. Patches 15 to 17 come from there. None of our tests had found these
   bugs, and our optimizations made one of them more frequent. On 30 December 2026 the list had 70 bugs. All titles were read,
   and the reports and examples of those that can matter for a 68000 without FPU. PR 129742 (an argument below the stack
@@ -121,5 +123,5 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
 - `reports/` is not committed unless the user asks. It is only on this computer.
 - Judge optimizations on real programs, not only on the small benchmarks.
 
-To go back: `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
+To go back: `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
 and the games built with it.
