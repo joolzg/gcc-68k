@@ -1,0 +1,105 @@
+Less work before and after loops:
+- Loops with dbra count down from the number of rounds. Sometimes the counter was worked back out of the end address,
+  with two shifts by 10 for example.
+- After a loop that has to stay, the last value of a pointer or counter comes from its register. It was computed again from
+  the start value and the count, which needed more registers in the loop or a shift.
+
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -683,6 +683,16 @@
+ #define DEFAULT_SIGNED_CHAR 1
+ #define MOVE_MAX 4
+ 
++/* What it costs ivopts, for every round, when dbra has to compute its counter
++   from the end value of another register.  */
++#define DOLOOP_COUNT_FROM_BOUND_COST (TUNE_68000_10 && !TARGET_COLDFIRE ? 2 : 0)
++
++/* After a loop that has to stay, take the last value of a variable from its
++   register.  Computing it from the start value and the count needs more
++   registers in the loop, or a slow shift.  */
++#define FINAL_VALUE_FROM_LOOP \
++  (TUNE_68000_10 && !TARGET_COLDFIRE && !optimize_size)
++
+ /* Two divu.w give the quotient and the remainder of 32 bits.  */
+ #define DIVMOD_BY_CONSTANT(MODE) \
+   ((MODE) == SImode && TUNE_68000_10 && !TARGET_COLDFIRE && !optimize_size)
+--- a/gcc/tree-scalar-evolution.cc
++++ b/gcc/tree-scalar-evolution.cc
+@@ -3862,6 +3862,43 @@
+   return fold_build2 (code1, type, inv, match_op[0]);
+ }
+ 
++#ifndef FINAL_VALUE_FROM_LOOP
++#define FINAL_VALUE_FROM_LOOP false
++#endif
++
++/* Callback for walk_tree: a multiplication, division or shift, or the second
++   variable.  */
++
++static tree
++needs_registers_r (tree *tp, int *walk_subtrees, void *data)
++{
++  if (TYPE_P (*tp))
++    *walk_subtrees = 0;
++  switch (TREE_CODE (*tp))
++    {
++    case MULT_EXPR:
++    case WIDEN_MULT_EXPR:
++    case LSHIFT_EXPR:
++    case RSHIFT_EXPR:
++    case TRUNC_DIV_EXPR:
++      return *tp;
++    case SSA_NAME:
++      return ++*(int *) data > 1 ? *tp : NULL_TREE;
++    default:
++      return NULL_TREE;
++    }
++}
++
++/* Return true if EXPR needs more than a constant and one variable, or an
++   expensive operation.  */
++
++static bool
++needs_registers_p (tree expr)
++{
++  int n = 0;
++  return walk_tree (&expr, needs_registers_r, &n, NULL) != NULL_TREE;
++}
++
+ /* Do final value replacement for LOOP, return true if we did anything.  */
+ 
+ bool
+@@ -3963,7 +4000,10 @@
+ 
+ 	     he probably knows that n is not large, and does not want it
+ 	     to be turned into n %= 45.  */
+-	  || expression_expensive_p (def, &cond_overflow_p))
++	  || expression_expensive_p (def, &cond_overflow_p)
++	  /* The loop stays, and a register has the value at its end.  */
++	  || (FINAL_VALUE_FROM_LOOP && get_virtual_phi (loop->header)
++	      && needs_registers_p (def)))
+ 	{
+ 	  if (dump_file && (dump_flags & TDF_DETAILS))
+ 	    {
+--- a/gcc/tree-ssa-loop-ivopts.cc
++++ b/gcc/tree-ssa-loop-ivopts.cc
+@@ -5587,6 +5587,19 @@
+       /* For doloop candidate/use pair, adjust to zero cost.  */
+       if (group->doloop_p && cand->doloop_p && elim_cost.cost > no_cost.cost)
+ 	cost = no_cost;
++#ifndef DOLOOP_COUNT_FROM_BOUND_COST
++#define DOLOOP_COUNT_FROM_BOUND_COST 0
++#endif
++      /* The doloop pass has to compute its counter from BOUND again, and the
++	 counter needs a register too.  */
++      if (DOLOOP_COUNT_FROM_BOUND_COST && group->doloop_p && !cand->doloop_p)
++	{
++	  edge exit = single_dom_exit (data->current_loop);
++	  class tree_niter_desc *desc
++	    = exit ? niter_for_exit (data, exit) : NULL;
++	  if (desc && TREE_CODE (desc->niter) != INTEGER_CST)
++	    cost += DOLOOP_COUNT_FROM_BOUND_COST;
++	}
+     }
+   else
+     {

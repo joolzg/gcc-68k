@@ -27,6 +27,8 @@ It downloads the sources, checks them and applies `patches/`:
 | 16 | Bug in GCC: a store that was still needed was sometimes deleted |
 | 17 | Four bugs in GCC: a loop over the high halves of a `long long` array read the wrong places, `volatile` stores could disappear or use only a part of a 32 bit value, and a copy in memory could go to the wrong place |
 | 18 | Fewer copies between registers, and copies out of loops where possible. Also fixes a compiler crash with `long long` at `-O2` |
+| 19 | Loops count down from the number of rounds, and take the last value of a pointer from its register, without working it out again |
+| 20 | Loops that look for something, as `memchr`, step the pointer while they compare, and end with one `dbcc`. Fixes two compiler crashes and `__builtin_eh_return` |
 
 Build programs again that were made without patches 15 to 17, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
@@ -61,7 +63,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
-| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `saved.py files.s` | No function changes a register of the caller before it saved it, for functions that can leave early |

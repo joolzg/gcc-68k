@@ -1,0 +1,381 @@
+Faster search loops, and three bugs of GCC:
+- cmp.b (a0),d0 beq out addq.l #1,a0 dbra is cmp.b (a0)+,d0 dbeq.  If the way out needs a0, it is set back there.
+- A jcc with a dbra behind it is not copied to other places, so that both stay one dbcc.
+- PR 80786: the compiler crashed with -mpcrel.
+- PR 126736: a function with __builtin_eh_return gave a wrong result when it returned normally.
+- Combine crashed at -O2 on a volatile value in a calculation of 16 bits, as in a[i] &= (unsigned short) (16 ^ v) >> 8.
+
+--- a/gcc/combine.cc
++++ b/gcc/combine.cc
+@@ -8442,6 +8442,11 @@
+ 	   simplify_subreg cannot be called with clobber, so bail out.  */
+ 	if (GET_CODE (tem) == CLOBBER)
+ 	  return NULL_RTX;
++	/* It can also be inside TEM, in a mode that does not fit there.  */
++	subrtx_iterator::array_type array;
++	FOR_EACH_SUBRTX (iter, array, tem, NONCONST)
++	  if (GET_CODE (*iter) == CLOBBER)
++	    return NULL_RTX;
+ 
+ 	simplified
+ 	  = simplify_subreg (mode, tem, GET_MODE (inner), SUBREG_BYTE (x));
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -192,6 +192,7 @@
+ static bool m68k_rtx_costs (rtx, machine_mode, int, int, int *, bool);
+ static bool m68k_can_use_doloop_p (const widest_int &, const widest_int &,
+ 				   unsigned int, bool);
++static bool m68k_cannot_copy_insn_p (rtx_insn *);
+ static bool m68k_predict_doloop_p (class loop *);
+ static void m68k_near_branches (void);
+ static void m68k_reorg (void);
+@@ -349,6 +350,9 @@
+ #undef TARGET_INVALID_WITHIN_DOLOOP
+ #define TARGET_INVALID_WITHIN_DOLOOP m68k_invalid_within_doloop
+ 
++#undef TARGET_CANNOT_COPY_INSN_P
++#define TARGET_CANNOT_COPY_INSN_P m68k_cannot_copy_insn_p
++
+ #undef TARGET_PREDICT_DOLOOP_P
+ #define TARGET_PREDICT_DOLOOP_P m68k_predict_doloop_p
+ 
+@@ -1292,6 +1296,19 @@
+   return current_frame.offset == 0;
+ }
+ 
++/* Jump to LABEL when the function returns with __builtin_eh_return, if CODE is
++   NE, or when it does not, if CODE is EQ.  */
++
++static void
++m68k_jump_eh_return (rtx_code code, rtx_code_label *label)
++{
++  rtx taken = EH_RETURN_TAKEN_RTX;
++  rtx test = gen_rtx_fmt_ee (code, VOIDmode, taken, const0_rtx);
++  JUMP_LABEL (emit_jump_insn (gen_cbranchsi4 (test, taken, const0_rtx, label)))
++    = label;
++  LABEL_NUSES (label)++;
++}
++
+ /* Emit RTL for the "epilogue" or "sibcall_epilogue" define_expand;
+    SIBCALL_P says which.
+ 
+@@ -1353,10 +1370,11 @@
+ 	}
+       else
+ 	{
+-	  if (sibcall_p)
++	  if (sibcall_p || crtl->calls_eh_return)
+ 	    {
+-	      /* All the scratch registers can have arguments, so move the frame
+-		 pointer for a moment.  */
++	      /* All the scratch registers can have arguments, or something for
++		 __builtin_eh_return, so move the frame pointer for a
++		 moment.  */
+ 	      emit_insn (gen_addsi3 (frame_pointer_rtx, frame_pointer_rtx,
+ 				     GEN_INT (-fsize)));
+ 	      emit_insn (gen_blockage ());
+@@ -1371,6 +1389,25 @@
+ 	}
+     }
+ 
++  /* __builtin_eh_return gets new values for d0 and d1 from where they were
++     saved.  A normal return needs the ones that are there now: PR 126736.  */
++  if (crtl->calls_eh_return && !TARGET_COLDFIRE)
++    {
++      rtx_code_label *label = gen_label_rtx ();
++      rtx base = restore_from_sp ? stack_pointer_rtx : frame_pointer_rtx;
++      HOST_WIDE_INT at = (restore_from_sp ? 0
++			  : -(current_frame.offset + fsize));
++      if (!sibcall_p)
++	m68k_jump_eh_return (NE, label);
++      for (int i = 0; i < 2; i++)
++	emit_move_insn (gen_frame_mem (SImode,
++				       plus_constant (Pmode, base,
++						      at + i * 4)),
++			gen_rtx_REG (SImode, D0_REG + i));
++      if (!sibcall_p)
++	emit_label (label);
++    }
++
+   if (current_frame.reg_no < MIN_MOVEM_REGS)
+     {
+       /* Restore each register separately in the same order moveml does.  */
+@@ -1473,10 +1510,18 @@
+ 			   stack_pointer_rtx,
+ 			   GEN_INT (fsize_with_regs)));
+ 
+-  if (crtl->calls_eh_return)
+-    emit_insn (gen_addsi3 (stack_pointer_rtx,
+-			   stack_pointer_rtx,
+-			   EH_RETURN_STACKADJ_RTX));
++  if (crtl->calls_eh_return && !sibcall_p)
++    {
++      /* In a normal return a0 can have the result.  */
++      rtx_code_label *label = gen_label_rtx ();
++      if (!TARGET_COLDFIRE)
++	m68k_jump_eh_return (EQ, label);
++      emit_insn (gen_addsi3 (stack_pointer_rtx,
++			     stack_pointer_rtx,
++			     EH_RETURN_STACKADJ_RTX));
++      if (!TARGET_COLDFIRE)
++	emit_label (label);
++    }
+ 
+   if (!sibcall_p)
+     emit_jump_insn (ret_rtx);
+@@ -1837,6 +1882,9 @@
+ rtx_code
+ m68k_find_flags_value (rtx op0, rtx op1, rtx_code code)
+ {
++  /* (a0)+ is something else every time.  */
++  if (side_effects_p (op0) || side_effects_p (op1))
++    return UNKNOWN;
+   if (flags_compare_op0 != NULL_RTX)
+     {
+       if (rtx_equal_p (op0, flags_compare_op0)
+@@ -2409,7 +2457,8 @@
+     return false;
+ 
+   if (flag_pic
+-      && !(strict_p && TARGET_PCREL)
++      /* adjust_address does not ask for a strict check, PR 80786.  */
++      && !((strict_p || reload_completed) && TARGET_PCREL)
+       && symbolic_operand (x, VOIDmode))
+     return false;
+ 
+@@ -12937,22 +12986,142 @@
+   return false;
+ }
+ 
+-/* Return true if a new block on edge E would come between the two jumps
+-   jCC E; dbra, that become one dbCC.  */
++/* ADD steps an address register at the start of the block where E goes.  Do
++   that in the last instruction in front of the jump, that uses the register
++   as an address.  OTHER is the other way, there the register is set back.  */
+ 
+ static bool
+-m68k_dbcc_exit_p (edge e)
++m68k_step_early (edge e, edge other, rtx_insn *add)
+ {
+-  if (single_pred_p (e->dest) || EDGE_COUNT (e->src->succs) != 2
+-      || !any_condjump_p (BB_END (e->src)))
++  rtx reg = SET_DEST (PATTERN (add));
++  const HOST_WIDE_INT step = INTVAL (XEXP (SET_SRC (PATTERN (add)), 1));
++  basic_block bb = e->src;
++  rtx_insn *use = BB_END (bb);
++  while (!NONDEBUG_INSN_P (use)
++	 || !(CALL_P (use) || m68k_mentions_p (reg, PATTERN (use))
++	      || reg_set_p (reg, use)))
++    {
++      if (use == BB_HEAD (bb))
++	return false;
++      use = PREV_INSN (use);
++    }
++  if (CALL_P (use) || GET_CODE (PATTERN (use)) != SET
++      || RTX_FRAME_RELATED_P (use) || reg_set_p (reg, use)
++      || side_effects_p (PATTERN (use)))
+     return false;
+-  edge other = EDGE_SUCC (e->src, EDGE_SUCC (e->src, 0) == e);
+-  if (other->dest == EXIT_BLOCK_PTR_FOR_FN (cfun))
++
++  rtx *loc = NULL;
++  int uses = 0;
++  subrtx_ptr_iterator::array_type array;
++  FOR_EACH_SUBRTX_PTR (iter, array, &PATTERN (use), NONCONST)
++    {
++      rtx x = **iter;
++      if (REG_P (x) && m68k_mentions_p (reg, x))
++	uses++;
++      if (MEM_P (x) && rtx_equal_p (XEXP (x, 0), reg)
++	  && known_eq (GET_MODE_SIZE (GET_MODE (x)), step))
++	loc = *iter;
++    }
++  if (!loc || uses != 1)
++    return false;
++
++  rtx back = NULL_RTX;
++  if (REGNO_REG_SET_P (df_get_live_in (other->dest), REGNO (reg)))
++    {
++      int percent = (e->probability.initialized_p ()
++		     ? e->probability.to_reg_br_prob_base ()
++		       * 100 / REG_BR_PROB_BASE
++		     : 50);
++      /* An addition is 8 cycles.  A new block can need a jump.  */
++      int cost = (single_pred_p (other->dest)
++		  || (other->flags & EDGE_FALLTHRU) ? 8 : 18);
++      if (!optimize_bb_for_speed_p (bb)
++	  || 8 * percent * 10 <= cost * (100 - percent) * 12)
++	return false;
++      back = gen_rtx_SET (reg, plus_constant (Pmode, reg, -step));
++    }
++  if (!validate_change (use, loc,
++			replace_equiv_address_nv (*loc, gen_rtx_POST_INC
++						  (Pmode, reg)), false))
+     return false;
+-  rtx_insn *insn;
+-  FOR_BB_INSNS (other->dest, insn)
+-    if (NONDEBUG_INSN_P (insn))
+-      return JUMP_P (insn) && GET_CODE (PATTERN (insn)) == PARALLEL;
++  if (dump_file)
++    fprintf (dump_file, "insn %d steps in insn %d%s\n", INSN_UID (add),
++	     INSN_UID (use), back ? ", and back on the other way" : "");
++
++  auto forget = [&] (rtx_insn *from, rtx_insn *to)
++    {
++      for (rtx_insn *i = from; i != to; i = NEXT_INSN (i))
++	if (DEBUG_BIND_INSN_P (i)
++	    && m68k_mentions_p (reg, INSN_VAR_LOCATION_LOC (i)))
++	  {
++	    INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	    df_insn_rescan (i);
++	  }
++	else if (NONDEBUG_INSN_P (i))
++	  if (rtx note = find_reg_equal_equiv_note (i))
++	    if (m68k_mentions_p (reg, XEXP (note, 0)))
++	      remove_note (i, note);
++    };
++  forget (use, NEXT_INSN (BB_END (bb)));
++  forget (BB_HEAD (e->dest), add);
++  add_reg_note (use, REG_INC, reg);
++  df_insn_rescan (use);
++  delete_insn (add);
++  if (back)
++    {
++      insert_insn_on_edge (back, other);
++      commit_edge_insertions ();
++    }
++  return true;
++}
++
++/* cmp.b (a0),d0 beq out addq.l #1,a0 is cmp.b (a0)+,d0 beq out.  When only a
++   dbra is left behind the jump, both become dbeq.  */
++
++static bool
++m68k_step_before_jump (basic_block bb)
++{
++  if (EDGE_COUNT (bb->succs) != 2 || !any_condjump_p (BB_END (bb)))
++    return false;
++  for (int way = 0; way < 2; way++)
++    {
++      edge e = EDGE_SUCC (bb, way), other = EDGE_SUCC (bb, !way);
++      if (((e->flags | other->flags) & (EDGE_COMPLEX | EDGE_CROSSING))
++	  || e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++	  || other->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++	  || e->dest == other->dest || e->dest == bb
++	  || !single_pred_p (e->dest))
++	continue;
++      rtx_insn *insn;
++      int n = 0;
++      FOR_BB_INSNS (e->dest, insn)
++	{
++	  if (!NONDEBUG_INSN_P (insn))
++	    continue;
++	  if (!NONJUMP_INSN_P (insn) || ++n > 12)
++	    break;
++	  rtx set = PATTERN (insn);
++	  if (GET_CODE (set) != SET || !REG_P (SET_DEST (set))
++	      || !ADDRESS_REG_P (SET_DEST (set))
++	      || !m68k_usable_reg_p (REGNO (SET_DEST (set)))
++	      || GET_CODE (SET_SRC (set)) != PLUS
++	      || !rtx_equal_p (XEXP (SET_SRC (set), 0), SET_DEST (set))
++	      || !CONST_INT_P (XEXP (SET_SRC (set), 1))
++	      || RTX_FRAME_RELATED_P (insn))
++	    continue;
++	  HOST_WIDE_INT step = INTVAL (XEXP (SET_SRC (set), 1));
++	  if (step != 1 && step != 2 && step != 4)
++	    continue;
++	  bool used = false;
++	  for (rtx_insn *i = BB_HEAD (e->dest); i != insn; i = NEXT_INSN (i))
++	    if (NONDEBUG_INSN_P (i)
++		&& (m68k_mentions_p (SET_DEST (set), PATTERN (i))
++		    || reg_set_p (SET_DEST (set), i)))
++	      used = true;
++	  if (!used && m68k_step_early (e, other, insn))
++	    return true;
++	}
++    }
+   return false;
+ }
+ 
+@@ -13011,8 +13180,6 @@
+       if (needs[0] == needs[1])
+ 	continue;
+       const int way = needs[0] ? 0 : 1;
+-      if (m68k_dbcc_exit_p (ways[way]))
+-	continue;
+ 
+       /* A copy sets the flags for a test of the register.  */
+       if (REG_P (src))
+@@ -13268,7 +13435,6 @@
+ 	    if ((e->flags & (EDGE_COMPLEX | EDGE_CROSSING))
+ 		|| e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
+ 		|| !e->count ().initialized_p ()
+-		|| m68k_dbcc_exit_p (e)
+ 		|| places.length () >= 4)
+ 	      return false;
+ 	    sreal times = e->count ().to_sreal_scale
+@@ -13389,6 +13555,15 @@
+ 
+   df_analyze ();
+   m68k_sink ();
++  if (!cfun->calls_setjmp && !crtl->calls_eh_return)
++    {
++      auto_vec<basic_block> blocks;
++      FOR_EACH_BB_FN (bb, cfun)
++	blocks.safe_push (bb);
++      for (basic_block b : blocks)
++	while (m68k_step_before_jump (b))
++	  df_analyze ();
++    }
+   FOR_EACH_BB_FN (bb, cfun)
+     {
+       rtx_insn *insn, *prev;
+@@ -13448,6 +13623,37 @@
+   return new pass_m68k_autoinc (ctxt);
+ }
+ 
++/* Return true if BB is only a dbra.  */
++
++static bool
++m68k_only_dbra_p (basic_block bb)
++{
++  rtx_insn *insn;
++  if (bb != EXIT_BLOCK_PTR_FOR_FN (cfun))
++    FOR_BB_INSNS (bb, insn)
++      if (NONDEBUG_INSN_P (insn))
++	return JUMP_P (insn) && GET_CODE (PATTERN (insn)) == PARALLEL;
++  return false;
++}
++
++/* Implement TARGET_CANNOT_COPY_INSN_P.  jCC and a dbra behind it become one
++   dbCC.  With a copy of the jCC somewhere else there is a label between them,
++   and the loop gets slower.  */
++
++static bool
++m68k_cannot_copy_insn_p (rtx_insn *insn)
++{
++  if (!reload_completed || !TUNE_68000_10 || TARGET_COLDFIRE
++      || !JUMP_P (insn) || !any_condjump_p (insn) || !BLOCK_FOR_INSN (insn))
++    return false;
++  edge e;
++  edge_iterator ei;
++  FOR_EACH_EDGE (e, ei, BLOCK_FOR_INSN (insn)->succs)
++    if (single_pred_p (e->dest) && m68k_only_dbra_p (e->dest))
++      return true;
++  return false;
++}
++
+ /* The most times the latch of the loop runs, for m68k_expand_doloop_end.
+    0 when it is not known, or does not fit in 16 bits.  */
+ static HOST_WIDE_INT m68k_doloop_max;
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -778,6 +778,8 @@
+ #define EH_RETURN_DATA_REGNO(N) \
+   ((N) < 2 ? (N) : INVALID_REGNUM)
+ #define EH_RETURN_STACKADJ_RTX	gen_rtx_REG (Pmode, A0_REG)
++/* 1 when the function returns that way.  */
++#define EH_RETURN_TAKEN_RTX	gen_rtx_REG (Pmode, A1_REG)
+ #define EH_RETURN_HANDLER_RTX					    \
+   gen_rtx_MEM (Pmode,						    \
+ 	       gen_rtx_PLUS (Pmode, arg_pointer_rtx,		    \
