@@ -1,0 +1,217 @@
+An instruction that steps an address register and uses it in its other address went to the
+wrong place: move.l (%a0)+,(%a0,%d0.l), and 64 bit moves in the other direction.
+Also a compiler crash from the same combination.  See PR 123853.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -193,6 +193,7 @@
+ 				   unsigned int, bool);
+ static bool m68k_predict_doloop_p (class loop *);
+ static void m68k_near_branches (void);
++static void m68k_reorg (void);
+ static int m68k_address_cost (rtx, machine_mode, addr_space_t, bool);
+ static const char *m68k_invalid_within_doloop (const rtx_insn *);
+ static rtl_opt_pass *make_pass_m68k_autoinc (gcc::context *);
+@@ -412,7 +413,7 @@
+ #define TARGET_HAVE_SPECULATION_SAFE_VALUE speculation_safe_value_not_needed
+ 
+ #undef TARGET_MACHINE_DEPENDENT_REORG
+-#define TARGET_MACHINE_DEPENDENT_REORG m68k_near_branches
++#define TARGET_MACHINE_DEPENDENT_REORG m68k_reorg
+ 
+ #undef TARGET_ASM_FINAL_POSTSCAN_INSN
+ #define TARGET_ASM_FINAL_POSTSCAN_INSN m68k_asm_final_postscan_insn
+@@ -13030,7 +13031,135 @@
+   return bytes;
+ }
+ 
+-/* Implement TARGET_MACHINE_DEPENDENT_REORG.  A branch to a far label takes 12
++/* Return the memory in *LOC with an address that steps a register which OTHER
++   uses too, or null.  */
++
++static rtx *
++m68k_stepped_memory (rtx *loc, const_rtx other)
++{
++  subrtx_ptr_iterator::array_type array;
++  FOR_EACH_SUBRTX_PTR (iter, array, loc, NONCONST)
++    if (MEM_P (**iter)
++	&& GET_RTX_CLASS (GET_CODE (XEXP (**iter, 0))) == RTX_AUTOINC
++	&& m68k_mentions_p (XEXP (XEXP (**iter, 0), 0), other))
++      return *iter;
++  return NULL;
++}
++
++/* Return true if X only uses the register that the address of MEM steps for the
++   same place in memory, as in
++     or.b #8,(%a0)+  */
++
++static bool
++m68k_same_stepped_memory_p (const_rtx mem, const_rtx x)
++{
++  const_rtx addr = XEXP (mem, 0), reg = XEXP (addr, 0);
++  const int size = GET_MODE_SIZE (GET_MODE (mem));
++  if (size > UNITS_PER_WORD)
++    return false;
++  rtx same = plus_constant (Pmode, const_cast<rtx> (reg),
++			    GET_CODE (addr) == PRE_DEC ? -size : 0);
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, x, NONCONST)
++    if (MEM_P (*iter) && GET_MODE (*iter) == GET_MODE (mem)
++	&& rtx_equal_p (XEXP (*iter, 0), same))
++      iter.skip_subrtxes ();
++    else if (REG_P (*iter) && m68k_mentions_p (reg, *iter))
++      return false;
++  return true;
++}
++
++/* In RTL all addresses in an instruction use the old value of a register that
++   the instruction steps.  The processor does the source first, so in
++     move.l (%a0)+,(%a0,%d0.l)
++   the destination uses the new value.  And a move of 64 bits is two
++   instructions, so the second one of
++     move.l (%a1,%a0.l),(%a0)+
++     move.l 4(%a1,%a0.l),(%a0)+
++   reads from the wrong place.  Step the register afterwards.  No other pass has
++   to know about this (PR 123853).  */
++
++static void
++m68k_fix_stepped_registers (void)
++{
++  for (rtx_insn *insn = get_insns (); insn; insn = NEXT_INSN (insn))
++    {
++      if (!NONJUMP_INSN_P (insn))
++	continue;
++      rtx set = single_set (insn);
++      if (!set)
++	continue;
++      rtx *dest = &SET_DEST (set);
++      if (GET_CODE (*dest) == STRICT_LOW_PART)
++	dest = &XEXP (*dest, 0);
++      if (!MEM_P (*dest))
++	continue;
++
++      rtx *loc = m68k_stepped_memory (&SET_SRC (set), XEXP (*dest, 0));
++      /* One move instruction reads its source before it steps the destination,
++	 and pushes of 64 bits take care of the stack pointer themselves.  */
++      if (!loc
++	  && (GET_MODE_SIZE (GET_MODE (*dest)) > UNITS_PER_WORD
++	      || !general_operand (SET_SRC (set), VOIDmode)))
++	{
++	  loc = m68k_stepped_memory (dest, SET_SRC (set));
++	  if (loc
++	      && (XEXP (XEXP (*loc, 0), 0) == stack_pointer_rtx
++		  || m68k_same_stepped_memory_p (*loc, SET_SRC (set))))
++	    loc = NULL;
++	}
++      if (!loc)
++	continue;
++
++      rtx addr = XEXP (*loc, 0), reg = XEXP (addr, 0);
++      int step = GET_MODE_SIZE (GET_MODE (*loc));
++      if (reg == stack_pointer_rtx && step == 1)
++	step = 2;
++      if (GET_CODE (addr) == PRE_DEC)
++	{
++	  step = -step;
++	  addr = plus_constant (Pmode, reg, step);
++	}
++      else
++	{
++	  gcc_assert (GET_CODE (addr) == POST_INC);
++	  addr = reg;
++	}
++      rtx_insn *last = insn;
++      rtx mem = replace_equiv_address_nv (*loc, addr);
++      if (validate_change (insn, loc, mem, false))
++	{
++	  if (rtx note = find_reg_note (insn, REG_INC, reg))
++	    remove_note (insn, note);
++	}
++      else
++	{
++	  /* A long move between two places in memory, done in parts.  */
++	  rtx from = SET_SRC (set), to = *dest;
++	  const int size = GET_MODE_SIZE (GET_MODE (to));
++	  if (!MEM_P (from) || size % UNITS_PER_WORD != 0
++	      || dest != &SET_DEST (PATTERN (insn)))
++	    fatal_insn ("cannot step the register afterwards:", insn);
++	  if (loc == dest)
++	    to = mem;
++	  else
++	    from = mem;
++	  for (int i = 0; i < size; i += UNITS_PER_WORD)
++	    {
++	      last = emit_insn_after (gen_rtx_SET
++				      (adjust_address_nv (to, SImode, i),
++				       adjust_address_nv (from, SImode, i)),
++				      last);
++	      if (recog_memoized (last) < 0)
++		fatal_insn ("cannot move a part of this:", insn);
++	    }
++	  delete_insn (insn);
++	}
++      insn = emit_insn_after (gen_addsi3 (reg, reg, GEN_INT (step)), last);
++    }
++}
++
++/* Used by m68k_reorg.  A branch to a far label takes 12
+    cycles when it is not taken, and one to a label at most 128 bytes away 8.  So
+    when it is not taken most of the time, make
+ 
+@@ -13126,6 +13255,15 @@
+     }
+ }
+ 
++/* Implement TARGET_MACHINE_DEPENDENT_REORG.  */
++
++static void
++m68k_reorg (void)
++{
++  m68k_fix_stepped_registers ();
++  m68k_near_branches ();
++}
++
+ /* Implement TARGET_ADDRESS_COST.  An index register is slower than the other
+    addresses on the 68000, 14 cycles for a byte or word instead of 8 for (An)+,
+    so a loop is better with a pointer for every array.  */
+--- a/gcc/rtl-ssa/changes.cc
++++ b/gcc/rtl-ssa/changes.cc
+@@ -36,6 +36,7 @@
+ #include "cfghooks.h"
+ #include "cfgrtl.h"
+ #include "sreal.h"
++#include "rtl-iter.h"
+ 
+ using namespace rtl_ssa;
+ 
+@@ -1141,6 +1142,30 @@
+ 	    return false;
+ 	  }
+ 
++  // Before RA, do not use a register in a second address when the instruction
++  // steps it.  That is valid RTL, but reload cannot handle it when the two
++  // memories have to be the same (PR 123853).  Pushes are fine.
++  for (rtx_obj_reference def : properties.refs ())
++    if (!reload_completed
++	&& def.is_pre_post_modify ()
++	&& def.regno != STACK_POINTER_REGNUM)
++      {
++	unsigned int count = 0;
++	subrtx_iterator::array_type array;
++	FOR_EACH_SUBRTX (iter, array, pat, NONCONST)
++	  if (REG_P (*iter)
++	      && def.regno >= REGNO (*iter)
++	      && def.regno < END_REGNO (*iter))
++	    count++;
++	if (count > 1)
++	  {
++	    if (dump_file && (dump_flags & TDF_DETAILS))
++	      fprintf (dump_file, "register %d is auto-modified and used"
++		       " again\n", def.regno);
++	    return false;
++	  }
++      }
++
+   // check_asm_operands checks the constraints after RA, so we don't
+   // need to do it again.
+   if (reload_completed && !asm_p)

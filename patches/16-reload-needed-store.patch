@@ -1,0 +1,52 @@
+A store that was still needed was deleted when another value of 64 bits shared its
+register.  See PR 129019, which suggests this fix.
+
+--- a/gcc/reload1.cc
++++ b/gcc/reload1.cc
+@@ -7088,6 +7088,28 @@
+ 				     new_class, new_mode);
+ }
+ 
++/* Return true if REG, where an output reload was stored, is not needed after
++   INSN.  A REG_DEAD note for a wider register is about another pseudo that
++   shares REG.  Only a part of that one may be used here, so it does not say that
++   the value in REG is dead (PR 129019).  */
++
++static bool
++stored_reg_dead_p (const rtx_insn *insn, const_rtx reg)
++{
++  if (!dead_or_set_p (insn, reg))
++    return false;
++  if (HARD_REGISTER_P (reg))
++    for (unsigned r = REGNO (reg); r < END_REGNO (reg); r++)
++      {
++	rtx note = find_regno_note (insn, REG_DEAD, r);
++	if (note
++	    && (REGNO (XEXP (note, 0)) < REGNO (reg)
++		|| END_REGNO (XEXP (note, 0)) > END_REGNO (reg)))
++	  return false;
++      }
++  return true;
++}
++
+ /* Generate insns to perform reload RL, which is for the insn in CHAIN and
+    has the number J.  OLD contains the value to be used as input.  */
+ 
+@@ -7134,7 +7156,7 @@
+       && REGNO (oldequiv) < FIRST_PSEUDO_REGISTER
+       && spill_reg_store[REGNO (oldequiv)]
+       && REG_P (old)
+-      && (dead_or_set_p (insn, spill_reg_stored_to[REGNO (oldequiv)])
++      && (stored_reg_dead_p (insn, spill_reg_stored_to[REGNO (oldequiv)])
+ 	  || rtx_equal_p (spill_reg_stored_to[REGNO (oldequiv)],
+ 			  rl->out_reg)))
+     delete_output_reload (insn, j, REGNO (oldequiv), reloadreg);
+@@ -7848,7 +7870,7 @@
+       /* The insn might have already some references to stackslots
+ 	 replaced by MEMs, while reload_out_reg still names the
+ 	 original pseudo.  */
+-      && (dead_or_set_p (insn, spill_reg_stored_to[REGNO (reg_rtx)])
++      && (stored_reg_dead_p (insn, spill_reg_stored_to[REGNO (reg_rtx)])
+ 	  || rtx_equal_p (spill_reg_stored_to[REGNO (reg_rtx)], rl->out_reg)))
+     delete_output_reload (insn, j, REGNO (reg_rtx), reg_rtx);
+ }

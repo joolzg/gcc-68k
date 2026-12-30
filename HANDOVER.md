@@ -1,7 +1,7 @@
 # Handover, 30 December 2026
 
-The compiler works, is installed in `toolchain/`, and patches 01 to 14 are on GitHub (`ec48492`). All five games are built with
-it. **Do first: check two open GCC bugs that give wrong code on the 68000** (see below). We do not know if they affect us.
+The compiler works and is installed in `toolchain/`, with patches 01 to 16. Patches 15 and 16 fix three wrong-code bugs of GCC
+itself. The games were built before those two, but their C code is the same with and without them.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
@@ -19,7 +19,7 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 
 In the games: the C code of Galaga takes about 53,700 cycles per game step (54,282 before patch 14), Pheonix 10,520 to 10,817.
 
-| Game | Built with this compiler | Tested by running |
+| Game | Built with patches 01 to 14 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes, ST version only | yes, three seeds, plays the same. The TT version is not built or tested |
@@ -27,13 +27,9 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
 
 ## Open work, in this order
 
-1. **[PR 129019](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=129019)**: at `-O2` and `-O3` with `-mcpu=68000`, GCC deletes a
-   store that is needed. The report says 16.2.0 is affected and `-mlra` is not. Next: run its example with our compiler.
-2. **[PR 123853](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=123853)**: since GCC 15, code like `move.l -(%a1),(%a1,%d0.l)`, which
-   changes a register that the same instruction uses for its destination. Next: look for this in the code of the games. A
-   [fix was posted](https://patchwork.sourceware.org/project/gcc/patch/20260707104821.64917-2-mikpelinux@gmail.com/).
-3. **Play Asteroids, BattleZone and Tempest** for a while.
-4. **Send the bug reports.** The texts are in `reports/`. The user sends them, in their own words: GCC has
+1. **Play Asteroids, BattleZone and Tempest** for a while.
+2. **Go through the open m68k bugs of GCC** for wrong code on the 68000. There are about 70, and ten of them were read.
+3. **Send the bug reports.** The texts are in `reports/`. The user sends them, in their own words: GCC has
    [rules about AI](https://gcc.gnu.org/ai-policy.html) and does not take patches written by one.
 
    | Text | Our patch | At GCC |
@@ -42,8 +38,10 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
    | `gcc-reload-bug.md` | 06 | not reported yet |
    | `gcc-pr128524-comment.md` | 03 | half of it reported, as PR 128524 |
    | `gcc-pr125728-comment.md` | 05 | reported as PR 125728, with the same fix |
+   | no text yet | 15 | half of it reported, as [PR 123853](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=123853). 64 bit copies that read at the wrong place are not in it |
+   | not needed | 16 | reported as [PR 129019](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=129019), with the same fix |
 
-5. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. Do not go on with saving
+4. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. Do not go on with saving
    registers: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
 
 ## Changing the compiler
@@ -59,7 +57,7 @@ In the games: the C code of Galaga takes about 53,700 cycles per game step (54,2
 ## Tests
 
 `build/work` has the setup for real programs and games. It is not in git and only on this computer. `r9f` in it is the
-installed compiler, to compare with. For a trial compiler `r10a`:
+compiler with patches 01 to 14, `r10e` the one with all, to compare with. For a trial compiler `r10a`:
 
 | Command | What it shows |
 |---|---|
@@ -76,8 +74,10 @@ same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it
 ## What went wrong before
 
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
-  add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py` and
-  `fuzzexit.py`. The original GCC has to agree with itself on every new generator first.
+  add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py`,
+  `fuzzexit.py` and `fuzzcopy.py`. The original GCC has to agree with itself on every new generator first.
+- **Look at GCC's list of open m68k bugs** now and then. Patches 15 and 16 come from there. None of our tests had found these
+  bugs, and our optimizations made one of them more frequent.
 - **Interrupt handlers** are only covered by `irq.sh`. A handler once used a register it had not saved.
 - **Register pairs:** `d5` can be half of the 64 bit value in `d4:d5`. Use `m68k_mentions_p`, not `reg_mentioned_p`.
 - **`reg_overlap_mentioned_p`** does not count a register that is only set.
@@ -97,4 +97,5 @@ same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it
 - `reports/` is not committed unless the user asks. It is only on this computer.
 - Judge optimizations on real programs, not only on the small benchmarks.
 
-To go back to the compiler before patches 13 and 14: `build/work/backup` has its files and the games built with it.
+To go back: `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
+and the games built with it.
