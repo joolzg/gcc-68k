@@ -23,7 +23,7 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
 | Game | Built with patches 01 to 18 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
-| Pheonix | yes, ST version only | yes, three seeds, plays the same. The TT version is not built or tested |
+| Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
 | Tempest | yes | **no** |
 | Asteroids, BattleZone | no, but their code is the same | **no** |
 | StarWars | yes, the program is the same as before | yes in Hatari, an earlier version |
@@ -106,6 +106,8 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
   `PATH`.
 - **libgcc** belongs to the compiler since patch 09. `bench/rebuild.sh` installs both. `mkv.sh` takes the installed libgcc, so
   that is not enough for a change in libgcc itself.
+- **`-flto` uses an old compiler.** `bench/rebuild.sh` installs `cc1` and `cc1plus` but not `lto1`, which is from 29 December and
+  lacks the later patches. Do not use `-flto` before that is changed.
 - **`/tmp` has a quota.** Dumps with `-da` and `-g` can be gigabytes. When it is full, tests stop with strange results.
 - **Moving an instruction to a way out of a loop** can make a new block between `jcc` and `dbra`. Then they no longer become one
   `dbcc`, and the loop is slower than before. `m68k_dbcc_exit_p` prevents it.
