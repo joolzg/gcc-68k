@@ -1,0 +1,622 @@
+Fewer copies, and a compiler crash:
+- Two registers that are copies of each other become one in more cases, also when both are read after the copy.
+- A copy or constant that only one way out of a block needs is made there, and out of a loop if that is cheaper.
+  This also makes more (%a0)+ possible.
+- x * 2 (4, 8...) of a 32 bit value that is known to be below 65536 is only a shift. It was made narrow and wide again.
+- PR 127300: the compiler crashed at -O2 on some code with long long (-fext-dce).
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -59,6 +59,7 @@
+ #include "lcm.h"
+ #include "cfgbuild.h"
+ #include "cfgcleanup.h"
++#include "sreal.h"
+ #include "cfgloop.h"
+ #include "gimple.h"
+ #include "gimple-iterator.h"
+@@ -9215,7 +9216,11 @@
+    - Everything that makes the value in d1 can do so in d0, when that is all in
+      the same block and d0 is free there.
+    - When d1 gets another value soon, both registers can change places until
+-     both are free.  */
++     both are free.
++
++   When d1 is used after it, but only before d0 changes, those can use d0.  In
++   move.l d1,d0 ; add.w d1,d0 that is add.w d0,d0, and then the second one is
++   possible.  */
+ 
+ class m68k_coalesce
+ {
+@@ -9231,6 +9236,7 @@
+   int forward (int, unsigned, unsigned);
+   int backward (int, unsigned, unsigned);
+   int exchange (int, unsigned, unsigned);
++  int later_uses (int, unsigned, unsigned);
+ };
+ 
+ /* Queue the changes that make INSN use register NEW_REGNO instead of
+@@ -9400,6 +9406,33 @@
+   return -1;
+ }
+ 
++/* Use register Y for everything that uses X after instruction COPY, which
++   copies X to Y.  Return the last instruction that uses X, or -1 if it is not
++   possible.  That one can change Y, it reads before that.  */
++
++int
++m68k_coalesce::later_uses (int copy, unsigned x, unsigned y)
++{
++  rtx reg_x = gen_rtx_REG (SImode, x), reg_y = gen_rtx_REG (SImode, y);
++
++  for (unsigned i = copy + 1; i < m_insns.length (); i++)
++    {
++      rtx_insn *insn = m_insns[i];
++      if (!insn)
++	continue;
++      if (CALL_P (insn) || reg_set_p (reg_x, insn))
++	return -1;
++      if (m68k_mentions_p (reg_x, PATTERN (insn))
++	  && !rename (insn, x, y, true, true))
++	return -1;
++      if (!TEST_HARD_REG_BIT (m_live_after[i], x))
++	return i;
++      if (reg_set_p (reg_y, insn))
++	return -1;
++    }
++  return -1;
++}
++
+ /* Do it in BB.  Return true if something changed.  */
+ 
+ bool
+@@ -9462,7 +9495,6 @@
+       rtx set = PATTERN (m_insns[i]);
+       unsigned x = REGNO (SET_SRC (set)), y = REGNO (SET_DEST (set));
+       if (x == y || DATA_REGNO_P (x) != DATA_REGNO_P (y)
+-	  || TEST_HARD_REG_BIT (m_live_after[i], x)
+ 	  || fixed_regs[x] || fixed_regs[y]
+ 	  || global_regs[x] || global_regs[y]
+ 	  || (frame_pointer_needed && (x == HARD_FRAME_POINTER_REGNUM
+@@ -9471,8 +9503,20 @@
+ 
+       unsigned keep = x, first = i;
+       bool both = false;
+-      int last = forward (i, x, y);
+-      if (last < 0 || !apply_change_group ())
++      int last;
++      if (TEST_HARD_REG_BIT (m_live_after[i], x))
++	{
++	  keep = y;
++	  last = later_uses (i, x, y);
++	  int start = last < 0 ? -1 : backward (i, x, y);
++	  if (start < 0 || !apply_change_group ())
++	    {
++	      cancel_changes (0);
++	      continue;
++	    }
++	  first = start;
++	}
++      else if ((last = forward (i, x, y)) < 0 || !apply_change_group ())
+ 	{
+ 	  cancel_changes (0);
+ 	  keep = y;
+@@ -12868,6 +12912,475 @@
+   return true;
+ }
+ 
++/* An instruction whose result only one of the two ways out of a block needs
++   moves to that way.  In a loop that is often the end of it:
++
++     1:	move.b (a4),(a0)		1: move.b (a4)+,(a0)+
++	move.l a4,d5			   dbra d3,1b
++	addq.l #1,a4			   move.l a4,d5
++	addq.l #1,a0			   subq.l #1,d5
++	dbra d3,1b
++
++   The address registers can have an increment then, too.  */
++
++/* Return true if X has an address that changes register REG, or any register
++   when REG is NULL.  */
++
++static bool
++m68k_steps_p (const_rtx x, const_rtx reg)
++{
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, x, NONCONST)
++    if (GET_RTX_CLASS (GET_CODE (*iter)) == RTX_AUTOINC
++	&& (!reg || reg_overlap_mentioned_p (reg, XEXP (*iter, 0))))
++      return true;
++  return false;
++}
++
++/* Return true if a new block on edge E would come between the two jumps
++   jCC E; dbra, that become one dbCC.  */
++
++static bool
++m68k_dbcc_exit_p (edge e)
++{
++  if (single_pred_p (e->dest) || EDGE_COUNT (e->src->succs) != 2
++      || !any_condjump_p (BB_END (e->src)))
++    return false;
++  edge other = EDGE_SUCC (e->src, EDGE_SUCC (e->src, 0) == e);
++  if (other->dest == EXIT_BLOCK_PTR_FOR_FN (cfun))
++    return false;
++  rtx_insn *insn;
++  FOR_BB_INSNS (other->dest, insn)
++    if (NONDEBUG_INSN_P (insn))
++      return JUMP_P (insn) && GET_CODE (PATTERN (insn)) == PARALLEL;
++  return false;
++}
++
++/* Move what is possible out of BB.  Return true if something changed.  */
++
++static bool
++m68k_sink_block (basic_block bb)
++{
++  rtx_insn *jump = BB_END (bb), *insn, *prev;
++  if (EDGE_COUNT (bb->succs) != 2 || !any_condjump_p (jump)
++      || !optimize_bb_for_speed_p (bb))
++    return false;
++  edge ways[2] = { EDGE_SUCC (bb, 0), EDGE_SUCC (bb, 1) };
++  auto_bitmap live[2];
++  int percent[2];
++  for (int i = 0; i < 2; i++)
++    {
++      edge e = ways[i];
++      if ((e->flags & (EDGE_COMPLEX | EDGE_CROSSING))
++	  || e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun))
++	return false;
++      bitmap_copy (live[i], df_get_live_in (e->dest));
++      percent[i] = (e->probability.initialized_p ()
++		    ? e->probability.to_reg_br_prob_base ()
++		      * 100 / REG_BR_PROB_BASE
++		    : 50);
++    }
++  if (ways[0]->dest == ways[1]->dest)
++    return false;
++
++  auto_vec<rtx> later[2];
++  auto_vec<rtx_insn *> after;
++  FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++    {
++      if (!NONDEBUG_INSN_P (insn))
++	continue;
++      if (CALL_P (insn) || asm_noperands (PATTERN (insn)) >= 0
++	  || GET_CODE (PATTERN (insn)) == ASM_INPUT
++	  || GET_CODE (PATTERN (insn)) == UNSPEC_VOLATILE)
++	break;
++      after.safe_push (insn);
++      if (insn == jump || !NONJUMP_INSN_P (insn)
++	  || RTX_FRAME_RELATED_P (insn)
++	  || GET_CODE (PATTERN (insn)) != SET)
++	continue;
++      rtx y = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++      if (!REG_P (y) || REGNO (y) >= SP_REG || REG_NREGS (y) != 1
++	  || !m68k_usable_reg_p (REGNO (y))
++	  || m68k_mentions_p (y, src)
++	  || side_effects_p (src) || m68k_steps_p (src, NULL_RTX))
++	continue;
++
++      /* Who needs it?  */
++      const bool needs[2] = { bitmap_bit_p (live[0], REGNO (y)) != 0,
++			      bitmap_bit_p (live[1], REGNO (y)) != 0 };
++      if (needs[0] == needs[1])
++	continue;
++      const int way = needs[0] ? 0 : 1;
++      if (m68k_dbcc_exit_p (ways[way]))
++	continue;
++
++      /* A copy sets the flags for a test of the register.  */
++      if (REG_P (src))
++	{
++	  rtx cond = XEXP (SET_SRC (pc_set (jump)), 0);
++	  if (COMPARISON_P (cond) && XEXP (cond, 1) == const0_rtx
++	      && m68k_mentions_p (src, XEXP (cond, 0)))
++	    continue;
++	}
++
++      HOST_WIDE_INT step = 0;
++      bool ok = true;
++      /* The last one is INSN itself.  */
++      for (unsigned i = 0; ok && i + 1 < after.length (); i++)
++	{
++	  rtx pattern = PATTERN (after[i]);
++	  if (m68k_mentions_p (y, pattern) || reg_set_p (y, after[i])
++	      || (m68k_mentions_p (stack_pointer_rtx, src)
++		  && m68k_steps_p (pattern, NULL_RTX)))
++	    ok = false;
++	  else if (REG_P (src) && GET_MODE (src) == SImode
++		   && GET_CODE (pattern) == SET
++		   && rtx_equal_p (SET_DEST (pattern), src)
++		   && GET_CODE (SET_SRC (pattern)) == PLUS
++		   && rtx_equal_p (XEXP (SET_SRC (pattern), 0), src)
++		   && CONST_INT_P (XEXP (SET_SRC (pattern), 1)))
++	    step += INTVAL (XEXP (SET_SRC (pattern), 1));
++	  else if (modified_in_p (src, after[i]))
++	    ok = false;
++	  else
++	    {
++	      /* Registers that an address changes.  */
++	      subrtx_iterator::array_type array;
++	      FOR_EACH_SUBRTX (iter, array, src, NONCONST)
++		if (REG_P (*iter) && m68k_steps_p (pattern, *iter))
++		  ok = false;
++	    }
++	}
++      if (!ok || !IN_RANGE (step, -32767, 32767))
++	continue;
++
++      /* What it costs there, in parts of what it costs here.  A new block at
++	 the end of a jump has a jump of its own.  */
++      int cost = 100;
++      if (step)
++	cost += ADDRESS_REG_P (y) ? 100 : IN_RANGE (step, -8, 8) ? 200 : 400;
++      if (!single_pred_p (ways[way]->dest)
++	  && !(ways[way]->flags & EDGE_FALLTHRU))
++	cost += 300;
++      if (cost > 100 && cost * percent[way] > 90 * 100)
++	continue;
++      rtx back = NULL_RTX;
++      if (step)
++	{
++	  back = gen_rtx_SET (y, plus_constant (SImode, y, -step));
++	  rtx_insn *test = make_insn_raw (back);
++	  if (recog_memoized (test) < 0)
++	    continue;
++	  extract_insn (test);
++	  if (!constrain_operands (1, get_enabled_alternatives (test)))
++	    continue;
++	}
++
++      if (dump_file)
++	fprintf (dump_file, "insn %d moves from block %d to block %d, "
++		 "step " HOST_WIDE_INT_PRINT_DEC "\n", INSN_UID (insn),
++		 bb->index, ways[way]->dest->index, step);
++      if (back)
++	later[way].safe_push (back);
++      later[way].safe_push (PATTERN (insn));
++      bitmap_clear_bit (live[way], REGNO (y));
++      subrtx_iterator::array_type array;
++      FOR_EACH_SUBRTX (iter, array, src, NONCONST)
++	if (REG_P (*iter))
++	  {
++	    for (unsigned r = REGNO (*iter); r < END_REGNO (*iter); r++)
++	      {
++		bitmap_set_bit (live[way], r);
++		for (rtx_insn *i : after)
++		  if (rtx note = find_regno_note (i, REG_DEAD, r))
++		    remove_note (i, note);
++	      }
++	  }
++      for (rtx_insn *i : after)
++	if (rtx note = find_reg_equal_equiv_note (i))
++	  if (i != insn && m68k_mentions_p (y, XEXP (note, 0)))
++	    remove_note (i, note);
++      for (rtx_insn *i = NEXT_INSN (insn); i != jump; i = NEXT_INSN (i))
++	if (DEBUG_BIND_INSN_P (i)
++	    && m68k_mentions_p (y, INSN_VAR_LOCATION_LOC (i)))
++	  {
++	    INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	    df_insn_rescan (i);
++	  }
++      after.pop ();
++      delete_insn (insn);
++    }
++
++  bool changed = false;
++  for (int way = 0; way < 2; way++)
++    if (!later[way].is_empty ())
++      {
++	/* The last one has to be first.  */
++	start_sequence ();
++	for (int i = later[way].length () - 1; i >= 0; i--)
++	  emit_insn (copy_insn (later[way][i]));
++	rtx_insn *seq = end_sequence ();
++	insert_insn_on_edge (seq, ways[way]);
++	changed = true;
++      }
++  if (changed)
++    commit_edge_insertions ();
++  return changed;
++}
++
++/* Return true if INSN uses or changes Y, or changes something in SRC.  */
++
++static bool
++m68k_in_the_way_p (rtx_insn *insn, rtx y, rtx src)
++{
++  rtx pattern = PATTERN (insn);
++  if (GET_CODE (pattern) == ASM_INPUT || RTX_FRAME_RELATED_P (insn)
++      || m68k_mentions_p (y, pattern) || reg_set_p (y, insn)
++      || modified_in_p (src, insn))
++    return true;
++  df_ref ref;
++  FOR_EACH_INSN_USE (ref, insn)
++    if (DF_REF_REGNO (ref) == REGNO (y))
++      return true;
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, src, NONCONST)
++    if (REG_P (*iter)
++	&& (m68k_steps_p (pattern, *iter)
++	    || (CALL_P (insn) && call_used_regs[REGNO (*iter)])))
++      return true;
++  return false;
++}
++
++/* Return true if registers X and Y have the same value at the end of BB,
++   because both are copies of one register.  */
++
++static bool
++m68k_same_value_p (basic_block bb, rtx x, rtx y)
++{
++  for (int n = 0; n < 4; n++)
++    {
++      rtx_insn *insn;
++      if (bb == ENTRY_BLOCK_PTR_FOR_FN (cfun))
++	return false;
++      FOR_BB_INSNS_REVERSE (bb, insn)
++	{
++	  if (!NONDEBUG_INSN_P (insn))
++	    continue;
++	  /* Before a copy the value is in the other register.  */
++	  rtx set = PATTERN (insn);
++	  if (GET_CODE (set) == SET && REG_P (SET_SRC (set))
++	      && GET_MODE (SET_SRC (set)) == SImode
++	      && (rtx_equal_p (SET_DEST (set), x)
++		  || rtx_equal_p (SET_DEST (set), y)))
++	    {
++	      if (rtx_equal_p (SET_DEST (set), x))
++		x = SET_SRC (set);
++	      else
++		y = SET_SRC (set);
++	      if (REGNO (x) == REGNO (y))
++		return true;
++	      continue;
++	    }
++	  if (CALL_P (insn) || GET_CODE (set) == ASM_INPUT
++	      || asm_noperands (set) >= 0
++	      || reg_set_p (x, insn) || reg_set_p (y, insn)
++	      || m68k_steps_p (set, x) || m68k_steps_p (set, y))
++	    return false;
++	}
++      if (!single_pred_p (bb))
++	return false;
++      bb = single_pred (bb);
++    }
++  return false;
++}
++
++/* Move INSN of BB, y = src, over as many blocks as possible, to the edges
++   where Y is needed.  That is good when those are executed less often, as the
++   ways out of a loop.  Return true if it is done.  */
++
++static bool
++m68k_sink_far (basic_block bb, rtx_insn *insn)
++{
++  rtx y = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  if (!bb->count.initialized_p ())
++    return false;
++  for (rtx_insn *i = BB_END (bb); i != insn; i = PREV_INSN (i))
++    if (NONDEBUG_INSN_P (i) && m68k_in_the_way_p (i, y, src))
++      return false;
++
++  /* The blocks it can go over.  */
++  auto_vec<basic_block> blocks;
++  auto_bitmap over;
++  auto clear_p = [&] (basic_block b)
++    {
++      rtx_insn *i;
++      if (b == bb || b == EXIT_BLOCK_PTR_FOR_FN (cfun))
++	return false;
++      FOR_BB_INSNS (b, i)
++	if (NONDEBUG_INSN_P (i) && m68k_in_the_way_p (i, y, src))
++	  return false;
++      return true;
++    };
++  auto needed_p = [&] (basic_block b)
++    { return REGNO_REG_SET_P (df_get_live_in (b), REGNO (y)); };
++  edge e;
++  edge_iterator ei;
++  blocks.safe_push (bb);
++  for (unsigned n = 0; n < blocks.length (); n++)
++    FOR_EACH_EDGE (e, ei, blocks[n]->succs)
++      if (needed_p (e->dest) && !bitmap_bit_p (over, e->dest->index)
++	  && clear_p (e->dest))
++	{
++	  if (blocks.length () > 64)
++	    return false;
++	  bitmap_set_bit (over, e->dest->index);
++	  blocks.safe_push (e->dest);
++	}
++  /* Only those that nothing else goes to, or where Y is the same anyway.  */
++  bool changed = true;
++  while (changed)
++    {
++      changed = false;
++      for (unsigned n = 1; n < blocks.length (); n++)
++	if (bitmap_bit_p (over, blocks[n]->index))
++	  FOR_EACH_EDGE (e, ei, blocks[n]->preds)
++	    if (e->src != bb && !bitmap_bit_p (over, e->src->index)
++		&& !(REG_P (src) && GET_MODE (src) == SImode
++		     && m68k_same_value_p (e->src, src, y)))
++	      {
++		bitmap_clear_bit (over, blocks[n]->index);
++		changed = true;
++		break;
++	      }
++    }
++  if (bitmap_empty_p (over))
++    return false;
++
++  /* Where it has to go.  */
++  auto_vec<edge> places;
++  sreal cost = 0, now = bb->count.to_sreal_scale
++			  (ENTRY_BLOCK_PTR_FOR_FN (cfun)->count);
++  for (unsigned n = 0; n < blocks.length (); n++)
++    if (n == 0 || bitmap_bit_p (over, blocks[n]->index))
++      FOR_EACH_EDGE (e, ei, blocks[n]->succs)
++	if (needed_p (e->dest) && !bitmap_bit_p (over, e->dest->index))
++	  {
++	    if ((e->flags & (EDGE_COMPLEX | EDGE_CROSSING))
++		|| e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++		|| !e->count ().initialized_p ()
++		|| m68k_dbcc_exit_p (e)
++		|| places.length () >= 4)
++	      return false;
++	    sreal times = e->count ().to_sreal_scale
++			    (ENTRY_BLOCK_PTR_FOR_FN (cfun)->count);
++	    /* A new block can need a jump.  */
++	    cost += (single_pred_p (e->dest) || (e->flags & EDGE_FALLTHRU)
++		     ? times : times * 4);
++	    places.safe_push (e);
++	  }
++  if (cost * 10 > now * 7)
++    return false;
++
++  if (dump_file)
++    fprintf (dump_file, "insn %d moves from block %d to %u edges\n",
++	     INSN_UID (insn), bb->index, places.length ());
++  for (unsigned n = 0; n < blocks.length (); n++)
++    if (n == 0 || bitmap_bit_p (over, blocks[n]->index))
++      {
++	rtx_insn *i;
++	FOR_BB_INSNS (blocks[n], i)
++	  if (DEBUG_BIND_INSN_P (i))
++	    {
++	      if (m68k_mentions_p (y, INSN_VAR_LOCATION_LOC (i)))
++		{
++		  INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++		  df_insn_rescan (i);
++		}
++	    }
++	  else if (NONDEBUG_INSN_P (i) && i != insn)
++	    {
++	      subrtx_iterator::array_type array;
++	      FOR_EACH_SUBRTX (iter, array, src, NONCONST)
++		if (REG_P (*iter))
++		  for (unsigned r = REGNO (*iter); r < END_REGNO (*iter); r++)
++		    if (rtx note = find_regno_note (i, REG_DEAD, r))
++		      remove_note (i, note);
++	      if (rtx note = find_reg_equal_equiv_note (i))
++		if (m68k_mentions_p (y, XEXP (note, 0)))
++		  remove_note (i, note);
++	    }
++      }
++  for (edge place : places)
++    insert_insn_on_edge (copy_insn (PATTERN (insn)), place);
++  delete_insn (insn);
++  commit_edge_insertions ();
++  return true;
++}
++
++/* Do it for the last instructions of BB.  */
++
++static bool
++m68k_sink_far_block (basic_block bb)
++{
++  rtx_insn *insn, *prev;
++  int n = 0;
++  if (!optimize_bb_for_speed_p (bb))
++    return false;
++  FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++    {
++      if (!NONDEBUG_INSN_P (insn))
++	continue;
++      if (CALL_P (insn) || ++n > 16)
++	break;
++      if (!NONJUMP_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
++	  || GET_CODE (PATTERN (insn)) != SET)
++	continue;
++      rtx y = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++      if (REG_P (y) && REGNO (y) < SP_REG && REG_NREGS (y) == 1
++	  && m68k_usable_reg_p (REGNO (y))
++	  && (CONSTANT_P (src)
++	      || (REG_P (src) && REGNO (src) < SP_REG
++		  && REGNO (src) != REGNO (y) && REG_NREGS (src) == 1
++		  && m68k_usable_reg_p (REGNO (src))))
++	  && m68k_sink_far (bb, insn))
++	return true;
++    }
++  return false;
++}
++
++/* Do it in all blocks.  */
++
++static void
++m68k_sink ()
++{
++  if (cfun->calls_setjmp || crtl->calls_eh_return)
++    return;
++  /* It can go on in the next block.  */
++  for (int i = 0; i < 3; i++)
++    {
++      bool changed = false;
++      auto_vec<basic_block> blocks;
++      basic_block bb;
++      FOR_EACH_BB_FN (bb, cfun)
++	blocks.safe_push (bb);
++      for (basic_block b : blocks)
++	{
++	  if (m68k_sink_block (b))
++	    {
++	      df_analyze ();
++	      changed = true;
++	    }
++	  if (m68k_sink_far_block (b))
++	    {
++	      df_analyze ();
++	      changed = true;
++	    }
++	}
++      if (!changed)
++	break;
++    }
++}
++
+ unsigned int
+ pass_m68k_autoinc::execute (function *)
+ {
+@@ -12875,6 +13388,7 @@
+   bool changed = false;
+ 
+   df_analyze ();
++  m68k_sink ();
+   FOR_EACH_BB_FN (bb, cfun)
+     {
+       rtx_insn *insn, *prev;
+--- a/gcc/ext-dce.cc
++++ b/gcc/ext-dce.cc
+@@ -471,6 +471,13 @@
+   if (!(REG_P (inner) || (SUBREG_P (inner) && REG_P (SUBREG_REG (inner)))))
+     return;
+ 
++  /* The new source would be the low part of a pair of registers.  Reload takes
++     any register for INNER, also the first one, and that has none in front of
++     it for the high part.  See PR 127300.  */
++  if (WORDS_BIG_ENDIAN && !targetm.lra_p ()
++      && maybe_gt (GET_MODE_SIZE (GET_MODE (src)), UNITS_PER_WORD))
++    return;
++
+   rtx new_pattern;
+   if (dump_file)
+     {
+--- a/gcc/tree-ssa-math-opts.cc
++++ b/gcc/tree-ssa-math-opts.cc
+@@ -2746,6 +2746,16 @@
+ 	  && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (rhs2)))
+     return false;
+ 
++  /* A shift does this.  When RHS1 has all the bits already, and only its value
++     is known to be small, making it narrow and wide again is extra work.  */
++  if (TREE_CODE (rhs2) == INTEGER_CST && integer_pow2p (rhs2)
++      && TREE_CODE (rhs1) == SSA_NAME
++      && TYPE_PRECISION (TREE_TYPE (rhs1)) == TYPE_PRECISION (type)
++      && !(is_gimple_assign (SSA_NAME_DEF_STMT (rhs1))
++	   && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code
++				     (SSA_NAME_DEF_STMT (rhs1)))))
++    return false;
++
+   to_mode = SCALAR_INT_TYPE_MODE (type);
+   from_mode = SCALAR_INT_TYPE_MODE (type1);
+   if (to_mode == from_mode)

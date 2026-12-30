@@ -26,6 +26,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 15 | Bugs in GCC: loops that copy to or from a fixed address, as a screen, could write or read at the wrong place. Also a compiler crash |
 | 16 | Bug in GCC: a store that was still needed was sometimes deleted |
 | 17 | Four bugs in GCC: a loop over the high halves of a `long long` array read the wrong places, `volatile` stores could disappear or use only a part of a 32 bit value, and a copy in memory could go to the wrong place |
+| 18 | Fewer copies between registers, and copies out of loops where possible. Also fixes a compiler crash with `long long` at `-O2` |
 
 Build programs again that were made without patches 15 to 17, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
