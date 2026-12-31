@@ -44,6 +44,9 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 |---|---|---|---|---|
 | 11 | Nested functions whose address is taken call Linux (`trap #0`) to clear the cache. Without Linux, as on an Atari ST, this crashes. The 68000 and 68010 have no cache, so they do not make the call any longer. From the 68020 on the call is needed, because there is a cache. A program without Linux then needs its own `__clear_cache` or `trap #0` handler | `int f(int a) { int g(int b) { return a + b; } return call(g); }` | yes, 68000 | fixed for 68000 and 68010 |
 
+A mistake of our own patch 20, not of GCC: with `-mpcrel`, a store to a global variable became `move.l %d0,(x:w,%pc)`, which no 68k has. The
+assembler gives an error, so there are no wrong programs. Patch 26 fixes it.
+
 ## 4. By design: the FPU rounds differently
 
 The original compiler gives the same results in all of these cases.

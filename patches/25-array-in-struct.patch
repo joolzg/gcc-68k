@@ -1,0 +1,46 @@
+Keep the place of an array in a struct as a part of the address
+
+expr.cc (get_inner_reference): p->array[i] with the array at offset 8
+gave the offset 8 + i * 4, which fold changes into (i + 2) * 4.  The 8
+is then an addition of its own (addq.l #2,%d0) or worse
+(lea 12(%a0),%a0), while the 68000 has 8(%a0,%d0.l) for the same price
+as (%a0,%d0.l).  Add constant field offsets to the bit position, like
+the offsets of bit fields and of MEM_REF.  This is for all CPUs.
+
+m68k.cc: --param ipa-sra-ptr-growth-factor=1 for the 68000 and 68010.
+With 2, a pointer is replaced by two long words or four words, which the
+caller has to load and to push.
+
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -8578,7 +8578,14 @@
+ 	    if (this_offset == 0)
+ 	      break;
+ 
+-	    offset = size_binop (PLUS_EXPR, offset, this_offset);
++	    /* Keep a constant out of OFFSET.  Otherwise 8 + i * 4 becomes
++	       (i + 2) * 4, and the 8 is no longer a part of the address.  */
++	    if (poly_int_tree_p (this_offset))
++	      bit_offset += (wi::sext (wi::to_poly_offset (this_offset),
++				       TYPE_PRECISION (sizetype))
++			     << LOG2_BITS_PER_UNIT);
++	    else
++	      offset = size_binop (PLUS_EXPR, offset, this_offset);
+ 	    bit_offset += wi::to_poly_offset (DECL_FIELD_BIT_OFFSET (field));
+ 
+ 	    /* ??? Right now we don't do anything with DECL_OFFSET_ALIGN.  */
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -809,6 +809,12 @@
+     SET_OPTION_IF_UNSET (&global_options, &global_options_set,
+ 			 flag_tree_slp_vectorize, 0);
+ 
++  /* Passing the values behind a pointer costs a load and a push for each, and
++     a load again in the function, which can load them through the pointer.  */
++  if (TUNE_68000_10 && !TARGET_COLDFIRE)
++    SET_OPTION_IF_UNSET (&global_options, &global_options_set,
++			 param_ipa_sra_ptr_growth_factor, 1);
++
+   /* With 16 bit integers this pass can move the stack pointer by 2 before the
+      registers are saved, which the unwind information cannot say:
+      PR 88160.  */

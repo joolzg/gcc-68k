@@ -33,6 +33,8 @@ It downloads the sources, checks them and applies `patches/`:
 | 22 | Known bugs of GCC that can give wrong programs, for all 680x0 and ColdFire CPUs, and mistakes in the software floating point of libgcc. [BUGS.md](BUGS.md) has those that we found ourselves, and what is left |
 | 23 | `bset` and `bclr` for a bit in memory where GCC knows that its number is 0 to 7. Bugs: on a 68020 to 68060, clearing a bit with a number above 7 could damage other memory (since patch 22), and comparing infinity with some NaN values |
 | 24 | `float` and `double` on the 68000 and 68010: multiplication takes less than half the time, the others 30 to 40% less. The routines come from the clang-68k project |
+| 25 | Arrays inside structs: `p->array[i]` uses the address `8(%a0,%d0.l)` instead of adding the 8 separately, which saves 8 to 12 cycles each time. A pointer is not replaced any more by up to four values that go over the stack |
+| 26 | Constants in loops: `btst` with the bit number in a register, and when no register is free, one that the loop does not use is saved before the loop and restored after it. The game logic of Pheonix is 3% faster. Bug of patch 20: `-mpcrel` made stores that do not exist |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
@@ -67,10 +69,10 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
-| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
-| `saved.py files.s` | No function changes a register of the caller before it saved it, for functions that can leave early |
+| `restored.py files.s` | Every function gives the registers of the caller back with the right values, on every path to `rts` |
 
 `bench/cpu/` has the tests for all 13 kinds of 68k CPU, from the 68000 to ColdFire with an FPU. They run in
 `qemu-system-m68k`. `libgcc.sh gcc folder` comes first, it makes a libgcc for each CPU.
@@ -79,6 +81,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 |---|---|
 | `cases.sh gcc folder` | The bugs of the m68k part that were fixed |
 | `fpu.sh gcc folder` | `float`, `double` and `long double`, compared with exact results |
+| `structs.sh gcc folder first last` | Random programs with arrays, unaligned structs and bit-fields in structs. The compiler of this computer gives the right results |
 | `torture.sh gcc folder results flags` | The execute tests of GCC. `CPUS="68000 68040"` takes only those CPUs |
 
 To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.

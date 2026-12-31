@@ -1,0 +1,397 @@
+Constants in loops: btst, and registers that the loop does not use
+
+- btst #3,(%a0) takes 12 cycles, btst %d1,(%a0) 8.  The pass that puts
+  constants in free registers knows btst now.
+- When no register is free, take one that the loop does not use.  Its
+  value goes to a free register (8 cycles) or on the stack (24 cycles),
+  and comes back at the exits of the loop.
+- Use the profile to see if the loop is done often enough.
+- Bug of patch 20: with -mpcrel, stores to global variables became
+  move.l %d0,(x:w,%pc), which does not exist.  The assembler rejects it.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -2559,8 +2559,12 @@
+     return false;
+ 
+   if (flag_pic
+-      /* adjust_address does not ask for a strict check, PR 80786.  */
+-      && !((strict_p || reload_completed) && TARGET_PCREL)
++      /* adjust_address does not ask for a strict check, PR 80786.  Allow
++	 that only while the assembler code is written: a store cannot have
++	 such an address, and passes before that would make one.  */
++      && !((strict_p
++	    || (reload_completed && !(cfun->curr_properties & PROP_cfg)))
++	   && TARGET_PCREL)
+       && symbolic_operand (x, VOIDmode))
+     return false;
+ 
+@@ -7852,6 +7856,7 @@
+   int gain;		/* Cycles, when it is in a register.  */
+   machine_mode mode;
+   bool operand;		/* The address itself is used, not what is there.  */
++  int last_bit;		/* For btst: the number of the highest bit.  */
+ };
+ 
+ /* All uses of a constant, or of addresses with the same symbol.  */
+@@ -9772,14 +9777,23 @@
+   bool do_copies (basic_block);
+   bool do_address_test (basic_block);
+   bool do_loop (class loop *);
++  bool borrow (class loop *, int, bool, HARD_REG_SET &,
++	       const HARD_REG_SET &, unsigned *, vec<edge> &);
++  void give_back (unsigned, unsigned, vec<edge> &);
+ };
+ 
++/* Registers that the function does not save, and that are used in a loop
++   which saves them itself.  They cannot be used anywhere else.  */
++
++static HARD_REG_SET m68k_borrowed_regs;
++
+ /* Registers this pass can use at all.  */
+ 
+ static bool
+ m68k_usable_reg_p (unsigned regno)
+ {
+   return (regno < SP_REG && !fixed_regs[regno]
++	  && !TEST_HARD_REG_BIT (m68k_borrowed_regs, regno)
+ 	  && !(frame_pointer_needed && regno == HARD_FRAME_POINTER_REGNUM)
+ 	  && (call_used_regs[regno] || df_regs_ever_live_p (regno))
+ 	  && !global_regs[regno]
+@@ -9893,6 +9907,28 @@
+ 
+   /* The second operand of an operation or a comparison.  */
+   rtx op = JUMP_P (insn) ? XEXP (src, 0) : src;
++
++  /* btst.  The highest bit of a byte, a word or a long word is done with tst.
++     The patterns with the number in a register are other ones, they have
++     (minus 7 number) or (minus 31 number).  */
++  if (JUMP_P (insn) && (GET_CODE (op) == EQ || GET_CODE (op) == NE)
++      && GET_CODE (XEXP (op, 0)) == ZERO_EXTRACT
++      && XEXP (op, 1) == const0_rtx
++      && XEXP (XEXP (op, 0), 1) == const1_rtx
++      && CONST_INT_P (XEXP (XEXP (op, 0), 2)))
++    {
++      rtx x = XEXP (XEXP (op, 0), 0);
++      int last_bit = (REG_P (x) && GET_MODE (x) == SImode ? 31
++		      : MEM_P (x) && GET_MODE (x) == QImode
++			&& offsettable_memref_p (x) ? 7 : 0);
++      HOST_WIDE_INT bit = last_bit - INTVAL (XEXP (XEXP (op, 0), 2));
++      if (IN_RANGE (bit, 0, last_bit) && bit % 8 != 7)
++	add_use (NULL_RTX, bit,
++		 { insn, &XEXP (XEXP (op, 0), 2), position, 0, 4, QImode,
++		   false, last_bit });
++      return;
++    }
++
+   switch (GET_CODE (op))
+     {
+     case PLUS:
+@@ -9977,6 +10013,10 @@
+ 	validate_change (use->insn, use->loc,
+ 			 replace_equiv_address_nv (*use->loc, addr), true);
+       }
++    else if (use->last_bit)
++      validate_change (use->insn, use->loc,
++		       gen_rtx_MINUS (SImode, GEN_INT (use->last_bit), reg),
++		       true);
+     else
+       validate_change (use->insn, use->loc, gen_rtx_REG (use->mode, regno),
+ 		       true);
+@@ -11295,6 +11335,117 @@
+   df_set_bb_dirty (bb);
+ }
+ 
++/* How often INSN is done each time the loop at ENTRY is reached, times 4.
++   This is mostly a guess.  */
++
++static int
++m68k_times_done (rtx_insn *insn, edge entry)
++{
++  profile_count before = entry->count ();
++  profile_count count = BLOCK_FOR_INSN (insn)->count;
++  if (!before.initialized_p () || !count.initialized_p ()
++      || !before.nonzero_p ())
++    return 32;
++  return (count.to_sreal_scale (before) * 4 > 400 ? 400
++	  : (count.to_sreal_scale (before) * 4).to_int ());
++}
++
++/* Find a register that LOOP does not use, but that has a value, or that the
++   function would have to save.  Save it before the loop, in another
++   register or on the stack.  GAIN is what all rounds save, times 4, and
++   ADDRESS is true for an address register.  BUSY are the registers that are
++   not free, MENTIONED those that the loop uses.  Return false if that costs
++   more than it saves.  Otherwise return the register in REGS[0], where it is
++   in REGS[1], and the exits of the loop in EXITS.  */
++
++bool
++pass_m68k_free_regs::borrow (class loop *loop, int gain, bool address,
++			     HARD_REG_SET &busy,
++			     const HARD_REG_SET &mentioned, unsigned *regs,
++			     vec<edge> &exits)
++{
++  if (optimize_size || crtl->calls_eh_return || cfun->calls_setjmp
++      || cfun->has_nonlocal_label)
++    return false;
++
++  /* What is saved here is only right again after the exits.  */
++  int cost = 0;
++  exits.truncate (0);
++  for (edge e : get_loop_exit_edges (loop))
++    {
++      if ((e->flags & (EDGE_COMPLEX | EDGE_SIBCALL))
++	  || e->dest == EXIT_BLOCK_PTR_FOR_FN (cfun)
++	  || e->insns.r)
++	return false;
++      /* This can need a block with a jump.  */
++      if (!(e->flags & EDGE_FALLTHRU) && !single_pred_p (e->dest))
++	cost = 12;
++      exits.safe_push (e);
++    }
++  if (exits.is_empty () || exits.length () > 2)
++    return false;
++
++  unsigned r, save;
++  for (r = address ? A0_REG : D0_REG; r < (address ? SP_REG : A0_REG); r++)
++    if (!TEST_HARD_REG_BIT (mentioned, r) && !fixed_regs[r] && !global_regs[r]
++	&& !(frame_pointer_needed && r == HARD_FRAME_POINTER_REGNUM)
++	&& !TEST_HARD_REG_BIT (m68k_borrowed_regs, r))
++      break;
++  if (r == (address ? SP_REG : A0_REG))
++    return false;
++
++  for (save = D0_REG; save < SP_REG; save++)
++    if (save != r && !TEST_HARD_REG_BIT (busy, save)
++	&& m68k_usable_reg_p (save))
++      break;
++  if (save == SP_REG && TEST_HARD_REG_BIT (mentioned, SP_REG))
++    return false;
++  cost += save == SP_REG ? 24 : 8;
++
++  if (dump_file)
++    fprintf (dump_file, "loop %d: register %u could save %d, costs %d\n",
++	     loop->num, r, gain / 4, cost);
++  /* The gain is a guess, the cost is not: ask for four times as much.  */
++  if (gain < 16 * (cost + 8))
++    return false;
++
++  regs[0] = r;
++  regs[1] = save;
++  return true;
++}
++
++/* Get the value of register R back at EXITS.  It is in register SAVE.  */
++
++void
++pass_m68k_free_regs::give_back (unsigned r, unsigned save, vec<edge> &exits)
++{
++  rtx reg = gen_rtx_REG (SImode, r);
++  for (edge e : exits)
++    {
++      start_sequence ();
++      if (save == SP_REG)
++	{
++	  rtx_insn *pop
++	    = emit_move_insn (reg, gen_rtx_MEM (SImode,
++						gen_rtx_POST_INC (Pmode,
++						  stack_pointer_rtx)));
++	  if (!frame_pointer_needed)
++	    {
++	      RTX_FRAME_RELATED_P (pop) = 1;
++	      add_reg_note (pop, REG_CFA_ADJUST_CFA,
++			    gen_rtx_SET (stack_pointer_rtx,
++					 plus_constant (Pmode,
++							stack_pointer_rtx,
++							4)));
++	    }
++	}
++      else
++	emit_move_insn (reg, gen_rtx_REG (SImode, save));
++      rtx_insn *seq = end_sequence ();
++      insert_insn_on_edge (seq, e);
++    }
++}
++
+ /* An innermost loop: load the registers before it.  */
+ 
+ bool
+@@ -11315,8 +11466,9 @@
+       || entry->src == ENTRY_BLOCK_PTR_FOR_FN (cfun))
+     return false;
+ 
+-  HARD_REG_SET busy;
++  HARD_REG_SET busy, mentioned;
+   CLEAR_HARD_REG_SET (busy);
++  CLEAR_HARD_REG_SET (mentioned);
+   m_values.truncate (0);
+   basic_block *body = get_loop_body (loop);
+   int defs[SP_REG] = {};
+@@ -11342,21 +11494,33 @@
+ 	    df_ref ref;
+ 	    find_uses (insn, always);
+ 	    FOR_EACH_INSN_DEF (ref, insn)
+-	      if (DF_REF_REGNO (ref) < SP_REG)
+-		{
+-		  SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
+-		  defs[DF_REF_REGNO (ref)]++;
+-		}
+-	    FOR_EACH_INSN_USE (ref, insn)
+-	      if (DF_REF_REGNO (ref) < SP_REG)
+-		SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
+-	    if (CALL_P (insn))
+-	      for (unsigned r = 0; r < SP_REG; r++)
+-		if (call_used_regs[r])
++	      {
++		if (DF_REF_REGNO (ref) < SP_REG)
+ 		  {
+-		    SET_HARD_REG_BIT (busy, r);
+-		    defs[r] += 2;
++		    SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++		    defs[DF_REF_REGNO (ref)]++;
+ 		  }
++		if (DF_REF_REGNO (ref) <= SP_REG)
++		  SET_HARD_REG_BIT (mentioned, DF_REF_REGNO (ref));
++	      }
++	    FOR_EACH_INSN_USE (ref, insn)
++	      {
++		if (DF_REF_REGNO (ref) < SP_REG)
++		  SET_HARD_REG_BIT (busy, DF_REF_REGNO (ref));
++		if (DF_REF_REGNO (ref) <= SP_REG)
++		  SET_HARD_REG_BIT (mentioned, DF_REF_REGNO (ref));
++	      }
++	    if (CALL_P (insn))
++	      {
++		SET_HARD_REG_BIT (mentioned, SP_REG);
++		for (unsigned r = 0; r < SP_REG; r++)
++		  if (call_used_regs[r])
++		    {
++		      SET_HARD_REG_BIT (busy, r);
++		      SET_HARD_REG_BIT (mentioned, r);
++		      defs[r] += 2;
++		    }
++	      }
+ 	    rtx set = single_set (insn);
+ 	    if (set && REG_P (SET_DEST (set))
+ 		&& REGNO (SET_DEST (set)) < SP_REG
+@@ -11371,7 +11535,16 @@
+     }
+   free (body);
+ 
++  /* Something that jumps back with goto is a loop as well, and is mostly left
++     in the first round.  Then a btst after the first block is not reached.  */
++  for (m68k_value *v : m_values)
++    for (m68k_use &use : v->uses)
++      if (use.last_bit && BLOCK_FOR_INSN (use.insn) != loop->header)
++	use.position = 0;
++
+   bool changed = false;
++  auto_vec<edge> exits;
++  auto_vec<std::pair<unsigned, unsigned> > borrowed;
+   start_sequence ();
+ 
+   /* Constants that are loaded in the loop.  */
+@@ -11423,7 +11596,19 @@
+ 	if (use.offset != best_base
+ 	    && m68k_use_gain (best_value, &use, best_base) > 0)
+ 	  uses.safe_push (&use);
+-      bool symbol = best_value->symbol != NULL;
++
++      /* A loop that is mostly done once or twice.  */
++      int total = 0;
++      for (m68k_use *use : uses)
++	total += (m68k_use_gain (best_value, use, best_base)
++		  * m68k_times_done (use->insn, entry));
++      if (!optimize_size && total <= 4 * m68k_load_cost (best_value))
++	{
++	  best_value->uses.truncate (0);
++	  continue;
++	}
++
++      bool symbol = best_value->symbol != NULL, found = false;
+       for (unsigned r = symbol ? A0_REG : D0_REG;
+ 	   r < (symbol ? SP_REG : A0_REG); r++)
+ 	if (m68k_usable_reg_p (r) && !TEST_HARD_REG_BIT (busy, r))
+@@ -11433,13 +11618,64 @@
+ 	      {
+ 		emit_insn (load);
+ 		SET_HARD_REG_BIT (busy, r);
++		SET_HARD_REG_BIT (mentioned, r);
+ 		changed = true;
+ 	      }
++	    found = true;
+ 	    break;
+ 	  }
++
++      unsigned regs[2];
++      rtx_insn *load;
++      if (!found
++	  && borrow (loop, total, symbol, busy, mentioned, regs, exits))
++	{
++	  bool saved = (call_used_regs[regs[0]]
++			|| df_regs_ever_live_p (regs[0]));
++	  if (replace (best_value, uses, regs[0], &load))
++	    {
++	      rtx reg = gen_rtx_REG (SImode, regs[0]);
++	      if (regs[1] == SP_REG)
++		{
++		  rtx_insn *push
++		    = emit_move_insn (gen_rtx_MEM (SImode,
++						   gen_rtx_PRE_DEC (Pmode,
++						     stack_pointer_rtx)), reg);
++		  if (!frame_pointer_needed)
++		    {
++		      RTX_FRAME_RELATED_P (push) = 1;
++		      add_reg_note (push, REG_CFA_ADJUST_CFA,
++				    gen_rtx_SET (stack_pointer_rtx,
++						 plus_constant (Pmode,
++						   stack_pointer_rtx, -4)));
++		    }
++		}
++	      else
++		{
++		  emit_move_insn (gen_rtx_REG (SImode, regs[1]), reg);
++		  df_set_regs_ever_live (regs[1], true);
++		  SET_HARD_REG_BIT (busy, regs[1]);
++		  SET_HARD_REG_BIT (mentioned, regs[1]);
++		}
++	      emit_insn (load);
++	      SET_HARD_REG_BIT (busy, regs[0]);
++	      SET_HARD_REG_BIT (mentioned, regs[0]);
++	      if (!saved)
++		SET_HARD_REG_BIT (m68k_borrowed_regs, regs[0]);
++	      borrowed.safe_push ({ regs[0], regs[1] });
++	      changed = true;
++	    }
++	}
+       best_value->uses.truncate (0);
+     }
+ 
++  /* In reverse order, for those on the stack.  */
++  while (!borrowed.is_empty ())
++    {
++      std::pair<unsigned, unsigned> b = borrowed.pop ();
++      give_back (b.first, b.second, exits);
++    }
++
+   rtx_insn *seq = end_sequence ();
+   if (changed)
+     insert_insn_on_edge (seq, entry);
+@@ -11452,6 +11688,8 @@
+   basic_block bb;
+   bool changed = false;
+ 
++  CLEAR_HARD_REG_SET (m68k_borrowed_regs);
++
+   /* Registers live longer after this, their notes have to be made again.  */
+   df_note_add_problem ();
+   df_analyze ();
+@@ -11531,6 +11769,8 @@
+   if (changed)
+     {
+       commit_edge_insertions ();
++      /* The borrowed registers are live at the end of the function now.  */
++      df_update_entry_exit_and_calls ();
+       FOR_EACH_BB_FN (bb, cfun)
+ 	df_set_bb_dirty (bb);
+       df_analyze ();
