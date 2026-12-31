@@ -1,0 +1,1100 @@
+Faster float and double on the 68000 and 68010: add, subtract, multiply and divide from the clang-68k project, under the Apache License v2.0 with LLVM Exceptions. A double multiplication takes 2019 cycles and not 6494.
+They always round to nearest, and do not set the exception flags in _fpCCR.
+
+--- a/libgcc/config/m68k/lb1sf68.S
++++ b/libgcc/config/m68k/lb1sf68.S
+@@ -692,6 +692,15 @@
+ #endif /* L_modsi3 */
+ 
+ 
++/* The 68000 and 68010 have their own routines to calculate, in float68000.S
++   and double68000.S.  */
++#if !defined (__mcoldfire__) && !defined (__mc68020__) \
++    && !defined (__mc68030__) && !defined (__mc68040__) \
++    && !defined (__mc68060__) && !defined (__mcpu32__) \
++    && !defined (__HAVE_68881__)
++#define SEPARATE_ARITHMETIC
++#endif
++
+ #ifdef  L_double
+ 
+ 	.globl	SYM (_fpCCR)
+@@ -730,10 +739,12 @@
+ 
+ | Entry points:
+ 
++#ifndef SEPARATE_ARITHMETIC
+ 	.globl SYM (__adddf3)
+ 	.globl SYM (__subdf3)
+ 	.globl SYM (__muldf3)
+ 	.globl SYM (__divdf3)
++#endif
+ 	.globl SYM (__negdf2)
+ 	.globl SYM (__cmpdf2)
+ 	.globl SYM (__cmpdf2_internal)
+@@ -808,6 +819,7 @@
+ | in the register pair d0-d1. They also preserve all registers except 
+ | d0-d1 and a0-a1.
+ 
++#ifndef SEPARATE_ARITHMETIC
+ |=============================================================================
+ |                              __subdf3
+ |=============================================================================
+@@ -2290,6 +2302,8 @@
+ 	unlk	a6
+ 	rts
+ 
++#endif /* !SEPARATE_ARITHMETIC */
++
+ |=============================================================================
+ |                              __negdf2
+ |=============================================================================
+@@ -2621,10 +2635,12 @@
+ 
+ | Entry points:
+ 
++#ifndef SEPARATE_ARITHMETIC
+ 	.globl SYM (__addsf3)
+ 	.globl SYM (__subsf3)
+ 	.globl SYM (__mulsf3)
+ 	.globl SYM (__divsf3)
++#endif
+ 	.globl SYM (__negsf2)
+ 	.globl SYM (__cmpsf2)
+ 	.globl SYM (__cmpsf2_internal)
+@@ -2694,6 +2710,7 @@
+ | in the single register d0. They also preserve all registers except 
+ | d0-d1 and a0-a1.
+ 
++#ifndef SEPARATE_ARITHMETIC
+ |=============================================================================
+ |                              __subsf3
+ |=============================================================================
+@@ -3730,6 +3747,8 @@
+ 	unlk	a6
+ 	rts
+ 
++#endif /* !SEPARATE_ARITHMETIC */
++
+ |=============================================================================
+ |                             __negsf2
+ |=============================================================================
+--- a/libgcc/config/m68k/t-floatlib
++++ b/libgcc/config/m68k/t-floatlib
+@@ -4,7 +4,8 @@
+    _eqdf2 _nedf2 _gtdf2 _gedf2 _ltdf2 _ledf2 \
+    _eqsf2 _nesf2 _gtsf2 _gesf2 _ltsf2 _lesf2
+ 
+-LIB2ADD = $(srcdir)/config/m68k/fpgnulib.c xfgnulib.c
++LIB2ADD = $(srcdir)/config/m68k/fpgnulib.c xfgnulib.c \
++   $(srcdir)/config/m68k/float68000.S $(srcdir)/config/m68k/double68000.S
+ 
+ xfgnulib.c: $(srcdir)/config/m68k/fpgnulib.c
+ 	echo '#define EXTFLOAT' > xfgnulib.c
+--- /dev/null
++++ b/libgcc/config/m68k/float68000.S
+@@ -0,0 +1,399 @@
++/* From the clang-68k project, runtime/float68000.S, under the Apache License
++   v2.0 with LLVM Exceptions.  Used for the 68000 and 68010 in place of the
++   routines in lb1sf68.S.  It always rounds to nearest and does not record
++   exceptions in _fpCCR.  */
++
++#if !defined (__mcoldfire__) && !defined (__mc68020__) \
++    && !defined (__mc68030__) && !defined (__mc68040__) \
++    && !defined (__mc68060__) && !defined (__mcpu32__) \
++    && !defined (__HAVE_68881__)
++
++| Addition, subtraction, multiplication and division of float for the 68000, called
++| by compiled code. IEEE 754, rounding to nearest, with infinity, NaN and denormals.
++| C calling convention: arguments on the stack, result in %d0,
++| %d0/%d1/%a0/%a1 may be changed.
++	.text
++
++| While calculating, bit 30 of %d0 is the first bit of the mantissa, and bit 0 is
++| set if anything was lost. %d4 is the exponent, bit 31 of %d6 the sign.
++
++	.globl	__subsf3
++	.type	__subsf3,@function
++__subsf3:
++	movem.l	4(%sp),%d0-%d1
++	bchg	#31,%d1
++	bra.s	add32
++
++	.globl	__addsf3
++	.type	__addsf3,@function
++__addsf3:
++	movem.l	4(%sp),%d0-%d1
++add32:
++	movem.l	%d2-%d6,-(%sp)
++	move.l	%d0,%d6
++	move.l	%d0,%d5
++	eor.l	%d1,%d5			| bit 31: the signs are different
++	add.l	%d0,%d0
++	add.l	%d1,%d1
++	cmp.l	%d1,%d0
++	bcc.s	1f
++	exg	%d0,%d1
++	eor.l	%d5,%d6
++1:	cmp.l	#0xff000000,%d0
++	bcc	add32_special
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#8,%d4
++	move.l	%d1,%d3
++	clr.w	%d3
++	swap	%d3
++	lsr.w	#8,%d3
++	move.l	#0xffffff,%d2
++	and.l	%d2,%d0
++	and.l	%d2,%d1
++	addq.l	#1,%d2
++	tst.w	%d4
++	beq.s	2f
++	or.l	%d2,%d0
++	tst.w	%d3
++	beq.s	3f
++	or.l	%d2,%d1
++	bra.s	4f
++2:	moveq	#1,%d4
++3:	moveq	#1,%d3
++4:	lsl.l	#6,%d0
++	lsl.l	#6,%d1
++	sub.w	%d4,%d3
++	neg.w	%d3
++	beq.s	6f
++	bsr	shift32
++6:	tst.l	%d5
++	bmi.s	7f
++	add.l	%d1,%d0
++	bpl	round32
++	lsr.l	#1,%d0
++	bcc.s	1f
++	bset	#0,%d0
++1:	addq.w	#1,%d4
++	bra	round32
++
++7:	sub.l	%d1,%d0
++	beq	return32		| x - x is +0
++	moveq	#30,%d5
++	btst	%d5,%d0
++	bne	round32
++1:	cmp.l	#0x400000,%d0		| many bits are gone: 8 at once
++	bcc.s	2f
++	cmp.w	#8,%d4
++	bls.s	2f
++	lsl.l	#8,%d0
++	subq.w	#8,%d4
++	bra.s	1b
++2:	btst	%d5,%d0
++	bne	round32
++3:	subq.w	#1,%d4
++	beq.s	4f
++	add.l	%d0,%d0
++	btst	%d5,%d0
++	beq.s	3b
++	bra	round32
++4:	moveq	#1,%d4
++	bra	round32
++
++add32_special:
++	bne	nan32
++	cmp.l	%d0,%d1
++	bne	inf32
++	tst.l	%d5
++	bmi	nan32
++	bra	inf32
++
++| Shift %d1 right by %d3. Changes %d2 and %d3.
++shift32:
++	cmp.w	#32,%d3
++	bcc.s	2f
++	move.l	%d1,%d2
++	lsr.l	%d3,%d1
++	neg.w	%d3
++	add.w	#32,%d3
++	lsl.l	%d3,%d2
++	beq.s	1f
++	bset	#0,%d1
++1:	rts
++2:	tst.l	%d1
++	beq.s	1b
++	moveq	#1,%d1
++	rts
++
++round32:
++	moveq	#127,%d2
++	and.b	%d0,%d2
++	moveq	#64,%d1
++	add.l	%d1,%d0
++	cmp.b	%d1,%d2
++	bne.s	1f
++	bclr	#7,%d0			| exactly between two numbers: to the even one
++1:	lsr.l	#7,%d0
++	subq.w	#1,%d4			| the first bit adds 1 to the exponent
++	swap	%d4
++	lsl.l	#7,%d4
++	add.l	%d4,%d0
++	cmp.l	#0x7f800000,%d0
++	bcc.s	inf32
++sign32:	tst.l	%d6
++	bpl.s	return32
++	bset	#31,%d0
++return32:
++	movem.l	(%sp)+,%d2-%d6
++	rts
++inf32:	move.l	#0x7f800000,%d0
++	bra.s	sign32
++nan32:	move.l	#0x7fc00000,%d0
++	bra.s	return32
++zero32:	moveq	#0,%d0
++	bra.s	sign32
++
++| %d0 is the rest, less than the divisor %d1, which has its bit 31 set. The low word of
++| %d2 is the high word of the divisor.
++	.macro	DIGIT32 to
++	move.l	%d0,%d3
++	swap	%d3
++	cmp.w	%d2,%d3
++	bcc.s	8f
++	divu.w	%d2,%d0
++	move.w	%d0,\to
++	clr.w	%d0
++	move.w	%d1,%d3
++	mulu.w	\to,%d3
++	sub.l	%d3,%d0
++	bcc.s	9f
++6:	subq.w	#1,\to			| the digit was too large, by 2 at most
++	add.l	%d1,%d0
++	bcc.s	6b
++	bra.s	9f
++	| DIVU would overflow: the digit is 0xffff or a little less
++8:	moveq	#-1,\to
++	move.w	%d1,%d3
++	mulu.w	\to,%d3
++	add.w	%d2,%d0
++	bcs.s	7f
++	swap	%d0
++	clr.w	%d0
++	sub.l	%d3,%d0
++	bcc.s	9f
++	bra.s	6b
++7:	swap	%d0
++	clr.w	%d0
++	sub.l	%d3,%d0
++9:
++	.endm
++
++	.globl	__divsf3
++	.type	__divsf3,@function
++__divsf3:
++	movem.l	4(%sp),%d0-%d1
++	movem.l	%d2-%d6,-(%sp)
++	move.l	%d0,%d6
++	eor.l	%d1,%d6			| sign
++	add.l	%d0,%d0
++	add.l	%d1,%d1
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#8,%d4
++	move.l	%d1,%d5
++	clr.w	%d5
++	swap	%d5
++	lsr.w	#8,%d5
++	move.l	#0xffffff,%d2
++	and.l	%d2,%d0
++	and.l	%d2,%d1
++	addq.l	#1,%d2
++	cmp.w	#255,%d4
++	beq	div32_special
++	cmp.w	#255,%d5
++	beq	div32_special
++	tst.w	%d4
++	beq	div32_small1
++	or.l	%d2,%d0
++div32_second:
++	tst.w	%d5
++	beq	div32_small2
++	or.l	%d2,%d1
++div32_go:
++	sub.w	%d5,%d4
++	add.w	#127,%d4
++	cmp.l	%d1,%d0			| the quotient of the mantissas gets 1 to 2
++	bcc.s	3f
++	add.l	%d0,%d0
++	subq.w	#1,%d4
++3:	lsl.l	#7,%d1			| the first bit is bit 31 now
++	lsl.l	#6,%d0			| dividend / 2, so it is less
++	move.l	%d1,%d2
++	swap	%d2
++	DIGIT32	%d5
++	move.w	%d5,%a0
++	DIGIT32	%d5
++	move.w	%a0,%d1
++	swap	%d1
++	move.w	%d5,%d1
++	tst.l	%d0
++	beq.s	4f
++	bset	#0,%d1
++4:
++end32:	| %d1 is the mantissa, first bit is bit 31: a denormal, too large, or round it
++	cmp.w	#255,%d4
++	bge	inf32
++	moveq	#1,%d3
++	tst.w	%d4
++	bgt.s	5f
++	sub.w	%d4,%d3			| a denormal
++	addq.w	#1,%d3
++	moveq	#1,%d4
++5:	ext.l	%d4
++	bsr	shift32
++	move.l	%d1,%d0
++	bra	round32
++
++	| Move the first bit of a denormal to its place, bit 24.
++div32_small1:
++	tst.l	%d0
++	beq.s	3f
++	moveq	#1,%d4
++2:	subq.w	#1,%d4
++	add.l	%d0,%d0
++	btst	#24,%d0
++	beq.s	2b
++	bra	div32_second
++3:	tst.l	%d1			| 0 / x
++	bne	zero32
++	tst.w	%d5
++	bne	zero32
++	bra	nan32
++div32_small2:
++	tst.l	%d1
++	beq	inf32			| x / 0
++	moveq	#1,%d5
++2:	subq.w	#1,%d5
++	add.l	%d1,%d1
++	btst	#24,%d1
++	beq.s	2b
++	bra	div32_go
++
++div32_special:
++	cmp.w	#255,%d4
++	bne.s	1f
++	tst.l	%d0
++	bne	nan32
++	cmp.w	#255,%d5
++	beq	nan32
++	bra	inf32
++1:	tst.l	%d1
++	bne	nan32
++	bra	zero32
++
++	.globl	__mulsf3
++	.type	__mulsf3,@function
++__mulsf3:
++	movem.l	4(%sp),%d0-%d1
++	movem.l	%d2-%d6,-(%sp)
++	move.l	%d0,%d6
++	eor.l	%d1,%d6			| sign
++	add.l	%d0,%d0
++	add.l	%d1,%d1
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#8,%d4
++	move.l	%d1,%d5
++	clr.w	%d5
++	swap	%d5
++	lsr.w	#8,%d5
++	move.l	#0xffffff,%d2
++	and.l	%d2,%d0
++	and.l	%d2,%d1
++	addq.l	#1,%d2
++	cmp.w	#255,%d4
++	beq	mul32_special
++	cmp.w	#255,%d5
++	beq	mul32_special
++	tst.w	%d4
++	beq	mul32_small1
++	or.l	%d2,%d0
++mul32_second:
++	tst.w	%d5
++	beq	mul32_small2
++	or.l	%d2,%d1
++mul32_go:
++	add.w	%d5,%d4
++	sub.w	#127,%d4
++	lsl.l	#6,%d0			| the first bit is bit 30, so the sums fit
++	lsl.l	#6,%d1
++	move.w	%d0,%d2
++	move.w	%d1,%d3
++	swap	%d0
++	swap	%d1
++	move.w	%d3,%d5
++	mulu.w	%d2,%d5			| al * bl
++	mulu.w	%d1,%d2			| al * bh
++	mulu.w	%d0,%d3			| ah * bl
++	mulu.w	%d0,%d1			| ah * bh
++	add.l	%d3,%d2
++	move.w	%d5,%d3
++	clr.w	%d5
++	swap	%d5
++	add.l	%d5,%d2
++	or.w	%d2,%d3			| the bits below the result
++	clr.w	%d2
++	swap	%d2
++	add.l	%d2,%d1
++	tst.w	%d3
++	beq.s	1f
++	bset	#0,%d1
++1:	lsl.l	#2,%d1			| the first bit is bit 30 or 31 now
++	bmi.s	2f
++	add.l	%d1,%d1
++	bra	end32
++2:	addq.w	#1,%d4
++	bra	end32
++
++	| Move the first bit of a denormal to its place, bit 24.
++mul32_small1:
++	tst.l	%d0
++	beq	zero32
++	moveq	#1,%d4
++1:	subq.w	#1,%d4
++	add.l	%d0,%d0
++	btst	#24,%d0
++	beq.s	1b
++	bra	mul32_second
++mul32_small2:
++	tst.l	%d1
++	beq	zero32
++	moveq	#1,%d5
++1:	subq.w	#1,%d5
++	add.l	%d1,%d1
++	btst	#24,%d1
++	beq.s	1b
++	bra	mul32_go
++
++mul32_special:
++	cmp.w	#255,%d4
++	beq.s	1f
++	exg	%d0,%d1
++	exg	%d4,%d5
++1:	tst.l	%d0
++	bne	nan32
++	cmp.w	#255,%d5
++	beq.s	2f
++	or.w	%d5,%d1
++	tst.l	%d1
++	beq	nan32			| infinity * 0
++	bra	inf32
++2:	tst.l	%d1
++	bne	nan32
++	bra	inf32
++
++#endif
++	.section .note.GNU-stack,"",@progbits
+--- /dev/null
++++ b/libgcc/config/m68k/double68000.S
+@@ -0,0 +1,602 @@
++/* From the clang-68k project, runtime/double68000.S, under the Apache License
++   v2.0 with LLVM Exceptions.  Used for the 68000 and 68010 in place of the
++   routines in lb1sf68.S.  It always rounds to nearest and does not record
++   exceptions in _fpCCR.  */
++
++#if !defined (__mcoldfire__) && !defined (__mc68020__) \
++    && !defined (__mc68030__) && !defined (__mc68040__) \
++    && !defined (__mc68060__) && !defined (__mcpu32__) \
++    && !defined (__HAVE_68881__)
++
++| Addition, subtraction, multiplication and division of double for the 68000, called
++| by compiled code. IEEE 754, rounding to nearest, with infinity, NaN and denormals.
++| C calling convention: arguments on the stack, result in %d0:%d1,
++| %d0/%d1/%a0/%a1 may be changed.
++	.text
++
++| While calculating, a number is %d0:%d1:%d6: bit 20 of %d0 is the first bit of the
++| mantissa, %d6 has the bits below the last one, and its bit 0 is set if anything
++| was lost. %d4 is the exponent as in the format, 1 for denormals too. Bit 31 of
++| %a0 is the sign.
++
++	.globl	__subdf3
++	.type	__subdf3,@function
++__subdf3:
++	movem.l	%d2-%d7,-(%sp)
++	movem.l	28(%sp),%d0-%d3
++	bchg	#31,%d2
++	bra.s	add64
++
++	.globl	__adddf3
++	.type	__adddf3,@function
++__adddf3:
++	movem.l	%d2-%d7,-(%sp)
++	movem.l	28(%sp),%d0-%d3
++add64:
++	move.l	%d0,%d7			| sign of the result
++	move.l	%d0,%d4
++	eor.l	%d2,%d4
++	move.l	%d4,%a1			| bit 31: the signs are different
++	add.l	%d0,%d0
++	add.l	%d2,%d2
++	cmp.l	%d2,%d0			| the larger one to %d0:%d1
++	bhi.s	2f
++	bne.s	1f
++	cmp.l	%d3,%d1
++	bcc.s	2f
++1:	exg	%d0,%d2
++	exg	%d1,%d3
++	eor.l	%d4,%d7
++2:	move.l	%d7,%a0
++	cmp.l	#0xffe00000,%d0
++	bcc	add64_special
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#5,%d4
++	move.l	%d2,%d5
++	clr.w	%d5
++	swap	%d5
++	lsr.w	#5,%d5
++	move.l	#0x1fffff,%d6
++	and.l	%d6,%d0
++	and.l	%d6,%d2
++	addq.l	#1,%d6			| the first bit, not stored in the format
++	tst.w	%d4
++	beq.s	3f
++	or.l	%d6,%d0
++	tst.w	%d5
++	beq.s	4f
++	or.l	%d6,%d2
++	bra.s	5f
++3:	moveq	#1,%d4
++4:	moveq	#1,%d5
++5:	lsr.l	#1,%d0
++	lsr.l	#1,%d2
++	moveq	#0,%d6
++	sub.w	%d4,%d5
++	neg.w	%d5
++	beq.s	6f
++	cmp.w	#96,%d5
++	bls.s	1f
++	moveq	#96,%d5
++1:	bsr	shift64
++6:	move.l	%a1,%d7
++	bmi.s	7f
++
++	add.l	%d3,%d1
++	addx.l	%d2,%d0
++	btst	#21,%d0
++	beq	round64
++	lsr.l	#1,%d0
++	roxr.l	#1,%d1
++	roxr.l	#1,%d6
++	bcc.s	1f
++	bset	#0,%d6
++1:	addq.w	#1,%d4
++	bra	round64
++
++7:	neg.l	%d6
++	subx.l	%d3,%d1
++	subx.l	%d2,%d0
++	btst	#20,%d0
++	bne	round64
++	move.l	%d0,%d5
++	or.l	%d1,%d5
++	or.l	%d6,%d5
++	beq	return64		| x - x is +0
++	moveq	#16,%d5
++	moveq	#32,%d7
++1:	cmp.l	%d7,%d0			| many bits are gone: 16 at once
++	bcc.s	2f
++	cmp.w	%d5,%d4
++	bls.s	2f
++	swap	%d0
++	swap	%d1
++	move.w	%d1,%d0
++	swap	%d6
++	move.w	%d6,%d1
++	clr.w	%d6
++	sub.w	%d5,%d4
++	bra.s	1b
++2:	btst	#20,%d0
++	bne	round64
++3:	subq.w	#1,%d4
++	beq.s	4f
++	add.l	%d6,%d6
++	addx.l	%d1,%d1
++	addx.l	%d0,%d0
++	btst	#20,%d0
++	beq.s	3b
++	bra	round64
++4:	moveq	#1,%d4
++	bra	round64
++
++	| %d0 is the high word of the larger one without its sign, twice
++add64_special:
++	bne	nan64
++	tst.l	%d1
++	bne	nan64
++	cmp.l	%d0,%d2			| infinity - infinity
++	bne	inf64
++	move.l	%a1,%d4
++	bmi	nan64
++	bra	inf64
++
++| Shift %d2:%d3 right by %d5, at most 96, and the bits that drop out into %d6.
++| Changes %d5 and %d7. shift64_more: %d6 already has bits.
++shift64:
++	moveq	#0,%d6
++shift64_more:
++1:	cmp.w	#32,%d5
++	bcs.s	3f
++	move.l	%d6,%d7
++	move.l	%d3,%d6
++	move.l	%d2,%d3
++	moveq	#0,%d2
++	tst.l	%d7
++	beq.s	2f
++	bset	#0,%d6
++2:	sub.w	#32,%d5
++	bra.s	1b
++3:	cmp.w	#16,%d5
++	bcs.s	5f
++	move.w	%d6,%d7
++	move.w	%d3,%d6
++	swap	%d6
++	move.w	%d2,%d3
++	swap	%d3
++	clr.w	%d2
++	swap	%d2
++	tst.w	%d7
++	beq.s	4f
++	bset	#0,%d6
++4:	sub.w	#16,%d5
++5:	tst.w	%d5
++	beq.s	7f
++	moveq	#-1,%d7
++	lsr.l	%d5,%d7
++	tst.l	%d6
++	beq.s	6f
++	ror.l	%d5,%d6
++	move.l	%d6,-(%sp)
++	and.l	%d7,%d6
++	cmp.l	(%sp)+,%d6
++	beq.s	6f
++	bset	#0,%d6
++6:	ror.l	%d5,%d3
++	ror.l	%d5,%d2
++	move.l	%d3,%d5
++	and.l	%d7,%d3
++	eor.l	%d3,%d5
++	or.l	%d5,%d6
++	move.l	%d2,%d5
++	and.l	%d7,%d2
++	eor.l	%d2,%d5
++	or.l	%d5,%d3
++7:	rts
++
++	| Round %d0:%d1:%d6 and put it together.
++round64:
++	add.l	%d6,%d6
++	bcc.s	2f
++	bne.s	1f
++	btst	#0,%d1			| exactly between two numbers: to the even one
++	beq.s	2f
++1:	addq.l	#1,%d1
++	bcc.s	2f
++	addq.l	#1,%d0
++2:	subq.w	#1,%d4			| the first bit adds 1 to the exponent
++	swap	%d4
++	lsl.l	#4,%d4
++	add.l	%d4,%d0
++	cmp.l	#0x7ff00000,%d0
++	bcc.s	inf64
++sign64:	move.l	%a0,%d7
++	bpl.s	return64
++	bset	#31,%d0
++return64:
++	movem.l	(%sp)+,%d2-%d7
++	rts
++inf64:	move.l	#0x7ff00000,%d0
++	moveq	#0,%d1
++	bra.s	sign64
++nan64:	move.l	#0x7ff80000,%d0
++	moveq	#0,%d1
++	bra.s	return64
++zero64:	moveq	#0,%d0
++	moveq	#0,%d1
++	bra.s	sign64
++
++| One step of a long division with digits of 16 bits. %d0:%d1 is the rest, less than
++| the divisor %d6:%d7, which is also at (%sp) and has its bit 31 set. The digit goes to
++| \to. %d5 counts what is above bit 63 of the rest.
++	.macro	DIGIT64 to
++	moveq	#0,%d5
++	move.l	%d0,%d3
++	swap	%d3
++	cmp.w	(%sp),%d3
++	bcc.s	8f
++	divu.w	(%sp),%d0
++	move.w	%d0,%d2
++	swap	%d1
++	move.w	%d1,%d0
++	clr.w	%d1
++7:	move.w	2(%sp),%d3
++	mulu.w	%d2,%d3
++	move.w	%d2,%d4
++	mulu.w	6(%sp),%d4
++	sub.l	%d4,%d1
++	subx.l	%d3,%d0
++	moveq	#0,%d4
++	subx.w	%d4,%d5
++	move.w	4(%sp),%d3
++	mulu.w	%d2,%d3
++	swap	%d3
++	move.w	%d3,%d4
++	clr.w	%d3
++	sub.l	%d3,%d1
++	subx.l	%d4,%d0
++	moveq	#0,%d4
++	subx.w	%d4,%d5
++	bpl.s	9f
++6:	subq.w	#1,%d2			| the digit was too large, by 2 at most
++	add.l	%d7,%d1
++	addx.l	%d6,%d0
++	addx.w	%d4,%d5
++	bmi.s	6b
++	bra.s	9f
++	| DIVU would overflow: the digit is 0xffff or a little less
++8:	moveq	#0,%d3
++	move.w	%d0,%d3
++	add.w	(%sp),%d3
++	moveq	#0,%d4
++	addx.w	%d4,%d5
++	move.w	%d3,%d0
++	swap	%d0
++	swap	%d1
++	move.w	%d1,%d0
++	clr.w	%d1
++	moveq	#-1,%d2
++	bra.s	7b
++9:	move.w	%d2,\to
++	.endm
++
++	.globl	__divdf3
++	.type	__divdf3,@function
++__divdf3:
++	movem.l	%d2-%d7,-(%sp)
++	movem.l	28(%sp),%d0-%d3
++	move.l	%d0,%d4
++	eor.l	%d2,%d4
++	move.l	%d4,%a0			| sign
++	add.l	%d0,%d0
++	add.l	%d2,%d2
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#5,%d4
++	move.l	%d2,%d5
++	clr.w	%d5
++	swap	%d5
++	lsr.w	#5,%d5
++	move.l	#0x1fffff,%d6
++	and.l	%d6,%d0
++	and.l	%d6,%d2
++	addq.l	#1,%d6
++	cmp.w	#2047,%d4
++	beq	div64_special
++	cmp.w	#2047,%d5
++	beq	div64_special
++	tst.w	%d4
++	beq	div64_small1
++	or.l	%d6,%d0
++div64_second:
++	tst.w	%d5
++	beq	div64_small2
++	or.l	%d6,%d2
++div64_go:
++	lsr.l	#1,%d0
++	lsr.l	#1,%d2
++	sub.w	%d5,%d4
++	add.w	#1023,%d4
++	cmp.l	%d2,%d0			| the quotient of the mantissas gets 1 to 2
++	bhi.s	4f
++	bne.s	3f
++	cmp.l	%d3,%d1
++	bcc.s	4f
++3:	add.l	%d1,%d1
++	addx.l	%d0,%d0
++	subq.w	#1,%d4
++4:	move.w	%d4,%a1
++	moveq	#11,%d5			| divisor << 11
++	lsl.l	%d5,%d2
++	rol.l	%d5,%d3
++	move.l	%d3,%d4
++	and.l	#0x7ff,%d4
++	or.l	%d4,%d2
++	eor.l	%d4,%d3
++	move.l	%d2,%d6
++	move.l	%d3,%d7
++	moveq	#10,%d5			| dividend << 10, so it is less
++	lsl.l	%d5,%d0
++	rol.l	%d5,%d1
++	move.l	%d1,%d4
++	and.l	#0x3ff,%d4
++	or.l	%d4,%d0
++	eor.l	%d4,%d1
++	subq.l	#8,%sp
++	movem.l	%d6-%d7,-(%sp)
++	DIGIT64	8(%sp)
++	DIGIT64	10(%sp)
++	DIGIT64	12(%sp)
++	DIGIT64	14(%sp)
++	addq.l	#8,%sp
++	move.l	(%sp)+,%d2
++	move.l	(%sp)+,%d3
++	or.l	%d1,%d0
++	beq.s	5f
++	bset	#0,%d3
++5:	move.w	%a1,%d6
++	ext.l	%d6
++	moveq	#11,%d5
++	cmp.w	#2047,%d6
++	bge	inf64
++	tst.w	%d6
++	bgt.s	7f
++	sub.w	%d6,%d5			| a denormal
++	addq.w	#1,%d5
++	moveq	#1,%d6
++	cmp.w	#96,%d5
++	bls.s	7f
++	moveq	#96,%d5
++7:	move.l	%d6,%d4
++	bsr	shift64
++	move.l	%d2,%d0
++	move.l	%d3,%d1
++	bra	round64
++
++	| Move the first bit of a denormal to its place (bit 21 before the shift).
++div64_small1:
++	moveq	#1,%d4
++	move.l	%d0,%d7
++	or.l	%d1,%d7
++	beq.s	4f
++	lsr.l	#1,%d0
++1:	subq.w	#1,%d4
++	add.l	%d1,%d1
++	addx.l	%d0,%d0
++	btst	#20,%d0
++	beq.s	1b
++	add.l	%d0,%d0
++	bra	div64_second
++4:	or.w	%d5,%d7			| 0 / x
++	or.l	%d2,%d7
++	or.l	%d3,%d7
++	beq	nan64
++	bra	zero64
++div64_small2:
++	moveq	#1,%d5
++	move.l	%d2,%d7
++	or.l	%d3,%d7
++	beq	inf64			| x / 0
++	lsr.l	#1,%d2
++1:	subq.w	#1,%d5
++	add.l	%d3,%d3
++	addx.l	%d2,%d2
++	btst	#20,%d2
++	beq.s	1b
++	add.l	%d2,%d2
++	bra	div64_go
++
++div64_special:
++	cmp.w	#2047,%d4
++	bne.s	1f
++	or.l	%d1,%d0
++	bne	nan64
++	cmp.w	#2047,%d5
++	beq	nan64
++	bra	inf64
++1:	or.l	%d3,%d2
++	bne	nan64
++	bra	zero64
++
++| One step of a multiplication: %d0:%d1 = (%d0:%d1 + %d5:%d6 * \from) >> 16. The word
++| that drops out goes into %d7. The sum has 80 bits at most, bit 64 is in X for a while.
++	.macro	MUL64 from, last=0
++	move.w	\from,%d2
++	beq.s	8f
++	move.w	%d6,%d3
++	mulu.w	%d2,%d3
++	move.w	%d5,%d4
++	mulu.w	%d2,%d4
++	add.l	%d3,%d1
++	addx.l	%d4,%d0
++	.if	\last
++	swap	%d7
++	move.w	%d1,%d7
++	swap	%d7
++	.else
++	or.w	%d1,%d7
++	.endif
++	move.w	%d0,%d1
++	swap	%d1
++	moveq	#0,%d3
++	move.w	%d3,%d0
++	addx.w	%d3,%d0
++	swap	%d0
++	swap	%d5
++	swap	%d6
++	move.w	%d6,%d3
++	mulu.w	%d2,%d3
++	move.w	%d5,%d4
++	mulu.w	%d2,%d4
++	add.l	%d3,%d1
++	addx.l	%d4,%d0
++	.if	\last==0
++	swap	%d5
++	swap	%d6
++	bra.s	9f
++	.endif
++8:	.if	\last==0			| the last word is never 0
++	or.w	%d1,%d7
++	move.w	%d0,%d1
++	swap	%d1
++	clr.w	%d0
++	swap	%d0
++	.endif
++9:
++	.endm
++
++	.globl	__muldf3
++	.type	__muldf3,@function
++__muldf3:
++	movem.l	%d2-%d7,-(%sp)
++	movem.l	28(%sp),%d0-%d3
++	move.l	%d0,%d4
++	eor.l	%d2,%d4
++	move.l	%d4,%a0			| sign
++	add.l	%d0,%d0
++	add.l	%d2,%d2
++	move.l	%d0,%d4
++	clr.w	%d4
++	swap	%d4
++	lsr.w	#5,%d4
++	move.l	%d2,%d5
++	clr.w	%d5
++	swap	%d5
++	lsr.w	#5,%d5
++	move.l	#0x1fffff,%d6
++	and.l	%d6,%d0
++	and.l	%d6,%d2
++	addq.l	#1,%d6
++	cmp.w	#2047,%d4
++	beq	mul64_special
++	cmp.w	#2047,%d5
++	beq	mul64_special
++	tst.w	%d4
++	beq	mul64_small1
++	or.l	%d6,%d0
++mul64_second:
++	tst.w	%d5
++	beq	mul64_small2
++	or.l	%d6,%d2
++mul64_go:
++	add.w	%d5,%d4
++	sub.w	#1023,%d4
++	move.w	%d4,%a1
++	lsr.l	#1,%d0
++	lsr.l	#1,%d2
++	movem.l	%d2-%d3,-(%sp)
++	moveq	#11,%d5			| %d5:%d6 = first number << 11
++	lsl.l	%d5,%d0
++	rol.l	%d5,%d1
++	move.l	%d1,%d6
++	and.l	#0x7ff,%d1
++	eor.l	%d1,%d6
++	or.l	%d1,%d0
++	move.l	%d0,%d5
++	moveq	#0,%d0
++	moveq	#0,%d1
++	moveq	#0,%d7
++	MUL64	6(%sp)
++	MUL64	4(%sp)
++	MUL64	2(%sp)
++	MUL64	(%sp),1
++	addq.l	#8,%sp
++	move.l	%d7,%d6
++	moveq	#0,%d4
++	move.w	%a1,%d4
++	btst	#20,%d0			| the first bit is bit 19 or 20
++	bne.s	1f
++	add.l	%d6,%d6
++	addx.l	%d1,%d1
++	addx.l	%d0,%d0
++	bra.s	2f
++1:	addq.w	#1,%d4
++2:	cmp.w	#2047,%d4
++	bge	inf64
++	tst.w	%d4
++	bgt	round64
++	moveq	#1,%d5			| a denormal
++	sub.w	%d4,%d5
++	cmp.w	#96,%d5
++	bls.s	3f
++	moveq	#96,%d5
++3:	move.l	%d0,%d2
++	move.l	%d1,%d3
++	bsr	shift64_more
++	move.l	%d2,%d0
++	move.l	%d3,%d1
++	moveq	#1,%d4
++	bra	round64
++
++	| Move the first bit of a denormal to its place (bit 21 before the shift).
++mul64_small1:
++	moveq	#1,%d4
++	move.l	%d0,%d7
++	or.l	%d1,%d7
++	beq	zero64
++	lsr.l	#1,%d0
++1:	subq.w	#1,%d4
++	add.l	%d1,%d1
++	addx.l	%d0,%d0
++	btst	#20,%d0
++	beq.s	1b
++	add.l	%d0,%d0
++	bra	mul64_second
++mul64_small2:
++	moveq	#1,%d5
++	move.l	%d2,%d7
++	or.l	%d3,%d7
++	beq	zero64
++	lsr.l	#1,%d2
++1:	subq.w	#1,%d5
++	add.l	%d3,%d3
++	addx.l	%d2,%d2
++	btst	#20,%d2
++	beq.s	1b
++	add.l	%d2,%d2
++	bra	mul64_go
++
++mul64_special:
++	cmp.w	#2047,%d4
++	beq.s	1f
++	exg	%d0,%d2
++	exg	%d1,%d3
++	exg	%d4,%d5
++1:	or.l	%d1,%d0
++	bne	nan64
++	or.l	%d3,%d2
++	cmp.w	#2047,%d5
++	beq.s	2f
++	or.w	%d5,%d2
++	tst.l	%d2
++	beq	nan64			| infinity * 0
++	bra	inf64
++2:	tst.l	%d2
++	bne	nan64
++	bra	inf64
++
++#endif
++	.section .note.GNU-stack,"",@progbits

@@ -25,11 +25,21 @@ NO int div7(int a) { return a / 7; }
 NO double pi(void) { return 3.14159265358979323846; }
 NO double x8(double a) { return a * 8.0; }
 NO int isless(double a, double b) { return a < b; }
+/* infinity and a NaN with the same high half */
+typedef union { ull u; double d; } du;
+NO int unordered(double a, double b) { return (a < b) | (a > b) << 1 | (a == b) << 2 | !(a != b) << 3; }
 /* PR 126121: bit numbers */
 NO void setb(unsigned char *p, int n) { *p |= 1 << (n & 7); }
 NO void clrb(unsigned char *p, int n) { *p &= ~(1 << (n & 7)); }
 NO void setbn(unsigned char *p, int n) { *p |= 1 << n; }
 NO void clrbn(unsigned char *p, int n) { *p &= ~(1 << n); }
+/* the same with numbers that are known to be small, or almost */
+NO void setlt8(unsigned char *p, unsigned n) { if (n < 8) *p |= 1 << n; }
+NO void setlt9(unsigned char *p, unsigned n) { if (n < 9) *p |= 1 << n; }
+NO void clrlt8(volatile unsigned char *p, unsigned char n) { if (n < 8) *p &= ~(1 << n); }
+NO void clrlt9(volatile unsigned char *p, unsigned char n) { if (n < 9) *p &= ~(1 << n); }
+NO void setneg(unsigned char *p, int n) { if (n < 8) *p |= n >= 0 ? 1 << n : 0; }
+NO void setall(unsigned char *p, unsigned char *q) { int i; for (i = 0; i < 8; i++) if (q[i]) *p |= 1 << i; }
 NO void setb7(unsigned char *p, int n) { *p |= 0x80 >> (n & 7); }
 /* PR 129298: the address of a variable is not a constant for __builtin_constant_p, so this path must stay */
 static struct { ll a[2]; } __attribute__((aligned(32))) aligned;
@@ -73,6 +83,10 @@ int main(void) {
   if (pi() != 3.14159265358979323846 || x8(1.25) != 10.0 || !isless(1, 2) || isless(2, 1)) return 14;
   for (i = 0; i < 40; i++) { u = 0x24; setb(&u, i); if (u != (0x24 | 1 << i % 8)) return 15; clrb(&u, i); if (u != (0x24 & ~(1 << i % 8))) return 16; u = 1; setb7(&u, i); if (u != (1 | 128 >> i % 8)) return 17; }
   for (i = 0; i < 31; i++) { u = 0x24; setbn(&u, i); if (u != (unsigned char)(0x24 | 1 << i)) return 20; clrbn(&u, i); if (u != (unsigned char)((0x24 | 1 << i) & ~(1 << i))) return 21; }
+  { static const du t[] = { { 0x7ff0000000000000ull }, { 0x7ff0000000000001ull }, { 0xfff0000000000000ull }, { 0xfff0000000000001ull } }; for (i = 0; i < 4; i++) if (unordered(t[i].d, t[i ^ 1].d) || unordered(1.0, t[i | 1].d)) return 24; }
+  for (i = 0; i < 12; i++) { u = 0x24; setlt8(&u, i); if (u != (i < 8 ? 0x24 | 1 << i : 0x24)) return 25; setlt9(&u, i); if (u != (i < 8 ? 0x24 | 1 << i : 0x24)) return 26;
+    u = 0xf5; clrlt8(&u, i); if (u != (i < 8 ? 0xf5 & ~(1 << i) : 0xf5)) return 27; u = 0xf5; clrlt9(&u, i); if (u != (i < 8 ? 0xf5 & ~(1 << i) : 0xf5)) return 28; u = 0x24; setneg(&u, i - 4); if (u != (i >= 4 ? 0x24 | 1 << (i - 4) : 0x24)) return 29; }
+  { unsigned char q[8] = { 1, 0, 0, 7, 0, 9, 0, 1 }; u = 2; setall(&u, q); if (u != 0xab) return 30; }
   i = isknown(); if (i < 1 || i > 3) return 22; i = isknown2(); if (i < 1 || i > 2) return 23;
 #if defined __HAVE_68881__ || defined __mcffpu__
   if (!irq(handler) || vc != -85 || va != 4) return 18; if (!irq(handler2) || vc != -80 || va != 5) return 19;

@@ -1,0 +1,400 @@
+Changing one bit of a byte in memory, and comparing with NaN:
+- bset and bclr are used again for *p |= 1 << n and *p &= ~(1 << n), where GCC knows that n is 0 to 7. GIMPLE knows that more often than RTL, so a pass at the end of GIMPLE marks these places.
+- Bug, 68020 to 68060: clearing bit n of a byte with n of 8 or more cleared a bit in the memory in front of the byte. Patch 22 uncovered this.
+- Bug in libgcc: __cmpdf2 gave "greater" for infinity and a NaN whose high half is that of infinity.
+
+--- a/gcc/combine.cc
++++ b/gcc/combine.cc
+@@ -9751,6 +9751,20 @@
+   return false;
+ }
+ 
++/* Return true if bit POS may not be a bit of a value with MODE.  1 << N is
++   an int, so N can be 8 or more when a byte is changed, and then the byte
++   stays the same.  A field at that position would be in other memory.  */
++
++static bool
++field_position_too_large_p (rtx pos, scalar_int_mode mode)
++{
++  return (GET_MODE_PRECISION (mode) < BITS_PER_WORD
++	  && (GET_MODE (pos) == VOIDmode
++	      ? !IN_RANGE (INTVAL (pos), 0, GET_MODE_PRECISION (mode) - 1)
++	      : (nonzero_bits (pos, GET_MODE (pos))
++		 >= (unsigned HOST_WIDE_INT) GET_MODE_PRECISION (mode))));
++}
++
+ /* See if X, a SET operation, can be rewritten as a bit-field assignment.
+    Return that assignment if so.
+ 
+@@ -9781,7 +9795,9 @@
+   if (GET_CODE (src) == AND && GET_CODE (XEXP (src, 0)) == ROTATE
+       && CONST_INT_P (XEXP (XEXP (src, 0), 0))
+       && INTVAL (XEXP (XEXP (src, 0), 0)) == -2
+-      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1)))
++      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1))
++      && !field_position_too_large_p (XEXP (XEXP (src, 0), 1),
++				      mode))
+     {
+       assign = make_extraction (VOIDmode, dest, 0, XEXP (XEXP (src, 0), 1),
+ 				1, true, true, false);
+@@ -9796,7 +9812,9 @@
+       && GET_CODE (SUBREG_REG (XEXP (src, 0))) == ROTATE
+       && CONST_INT_P (XEXP (SUBREG_REG (XEXP (src, 0)), 0))
+       && INTVAL (XEXP (SUBREG_REG (XEXP (src, 0)), 0)) == -2
+-      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1)))
++      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1))
++      && !field_position_too_large_p (XEXP (SUBREG_REG (XEXP (src, 0)), 1),
++				      mode))
+     {
+       assign = make_extraction (VOIDmode, dest, 0,
+ 				XEXP (SUBREG_REG (XEXP (src, 0)), 1),
+@@ -9810,7 +9828,9 @@
+      one-bit field.  */
+   if (GET_CODE (src) == IOR && GET_CODE (XEXP (src, 0)) == ASHIFT
+       && XEXP (XEXP (src, 0), 0) == const1_rtx
+-      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1)))
++      && rtx_equal_for_field_assignment_p (dest, XEXP (src, 1))
++      && !field_position_too_large_p (XEXP (XEXP (src, 0), 1),
++				      mode))
+     {
+       assign = make_extraction (VOIDmode, dest, 0, XEXP (XEXP (src, 0), 1),
+ 				1, true, true, false);
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -62,7 +62,11 @@
+ #include "sreal.h"
+ #include "cfgloop.h"
+ #include "gimple.h"
++#include "ssa.h"
+ #include "gimple-iterator.h"
++#include "gimple-range.h"
++#include "gimple-pretty-print.h"
++#include "langhooks.h"
+ #include "tree-pass.h"
+ #include "context.h"
+ /* ??? Need to add a dependency between m68k.o and sched-int.h.  */
+@@ -207,6 +211,10 @@
+ static rtl_opt_pass *make_pass_m68k_free_regs (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_known_bits (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_sums (gcc::context *);
++static gimple_opt_pass *make_pass_m68k_bit_numbers (gcc::context *);
++static void m68k_init_builtins (void);
++static tree m68k_builtin_decl (unsigned, bool);
++static rtx m68k_expand_builtin (tree, rtx, rtx, machine_mode, int);
+ #if M68K_HONOR_TARGET_STRICT_ALIGNMENT
+ static bool m68k_return_in_memory (const_tree, const_tree);
+ #endif
+@@ -314,6 +322,13 @@
+ #undef TARGET_RTX_COSTS
+ #define TARGET_RTX_COSTS m68k_rtx_costs
+ 
++#undef TARGET_INIT_BUILTINS
++#define TARGET_INIT_BUILTINS m68k_init_builtins
++#undef TARGET_BUILTIN_DECL
++#define TARGET_BUILTIN_DECL m68k_builtin_decl
++#undef TARGET_EXPAND_BUILTIN
++#define TARGET_EXPAND_BUILTIN m68k_expand_builtin
++
+ #undef TARGET_ATTRIBUTE_TABLE
+ #define TARGET_ATTRIBUTE_TABLE m68k_attribute_table
+ 
+@@ -590,6 +605,8 @@
+ {
+   register_pass (make_pass_m68k_known_bits (g), PASS_POS_INSERT_BEFORE,
+ 		 "ce1", 1);
++  register_pass (make_pass_m68k_bit_numbers (g), PASS_POS_INSERT_AFTER,
++		 "optimized", 1);
+   register_pass (make_pass_m68k_sums (g), PASS_POS_INSERT_BEFORE,
+ 		 "ira", 1);
+   register_pass (make_pass_m68k_early_exit (g), PASS_POS_INSERT_BEFORE,
+@@ -12367,6 +12384,228 @@
+    also add A to the byte, and then it has to clear a register for the next
+    byte.  */
+ 
++/* bset and bclr on memory only use the low three bits of the bit number, so
++   they are wrong for 1 << n if n can be 8 or more (PR 126121).  GIMPLE often
++   knows that n is small, but RTL does not.  This pass looks for *p |= 1 << n
++   and *p &= ~(1 << n) with n known to be 0 to 7, and puts the internal function
++   m68k_bit (n) in place of the shift.  Its insn is combined with the access to
++   memory, and is the shift again if that is not possible.  */
++
++static GTY(()) tree m68k_bit_decl;
++
++static void
++m68k_init_builtins (void)
++{
++  tree type = build_function_type_list (unsigned_char_type_node,
++					unsigned_char_type_node, NULL_TREE);
++  m68k_bit_decl = add_builtin_function ("__builtin_m68k_bit", type, 0,
++					BUILT_IN_MD, NULL, NULL_TREE);
++  TREE_READONLY (m68k_bit_decl) = 1;
++  TREE_NOTHROW (m68k_bit_decl) = 1;
++}
++
++static tree
++m68k_builtin_decl (unsigned code, bool)
++{
++  return code == 0 ? m68k_bit_decl : error_mark_node;
++}
++
++static rtx
++m68k_expand_builtin (tree exp, rtx target, rtx, machine_mode, int)
++{
++  rtx n = expand_normal (CALL_EXPR_ARG (exp, 0));
++  if (!target || !register_operand (target, QImode))
++    target = gen_reg_rtx (QImode);
++  emit_insn (gen_m68k_bit (target, force_reg (QImode, n)));
++  return target;
++}
++
++namespace {
++
++const pass_data pass_data_m68k_bit_numbers =
++{
++  GIMPLE_PASS, "m68k_bit_numbers", OPTGROUP_NONE, TV_NONE, PROP_ssa, 0, 0, 0, 0
++};
++
++class pass_m68k_bit_numbers : public gimple_opt_pass
++{
++public:
++  pass_m68k_bit_numbers (gcc::context *ctxt)
++    : gimple_opt_pass (pass_data_m68k_bit_numbers, ctxt) {}
++  bool gate (function *) final override { return optimize > 0; }
++  unsigned int execute (function *) final override;
++};
++
++/* A byte in memory in which one bit is changed: operand NUM of OP is
++   1 << n, with SHIFT, or the inverse of it.  */
++
++struct m68k_changed_bit
++{
++  gassign *op, *shift;
++  int num;
++};
++
++/* If X is only used once, and computed in BB, return the assignment.  */
++
++static gassign *
++m68k_single_def (tree x, basic_block bb)
++{
++  if (TREE_CODE (x) != SSA_NAME || !has_single_use (x))
++    return NULL;
++  gassign *def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (x));
++  return def && gimple_bb (def) == bb ? def : NULL;
++}
++
++/* Return true if N is X & 7, maybe converted.  The insns for a number with a
++   mask do without the mask then.  */
++
++static bool
++m68k_masked_p (tree n)
++{
++  while (TREE_CODE (n) == SSA_NAME)
++    {
++      gassign *def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (n));
++      if (!def)
++	return false;
++      if (gimple_assign_rhs_code (def) == BIT_AND_EXPR)
++	return (TREE_CODE (gimple_assign_rhs2 (def)) == INTEGER_CST
++		&& wi::to_wide (gimple_assign_rhs2 (def)) == 7);
++      if (!gimple_assign_cast_p (def))
++	return false;
++      n = gimple_assign_rhs1 (def);
++    }
++  return false;
++}
++
++/* Return true if STMT stores a byte in which one bit was set or cleared, and
++   describe that in B.  */
++
++static bool
++m68k_find_changed_bit (gimple *stmt, m68k_changed_bit *b)
++{
++  if (!gimple_assign_single_p (stmt) || !gimple_vdef (stmt)
++      || TYPE_MODE (TREE_TYPE (gimple_assign_lhs (stmt))) != QImode)
++    return false;
++  basic_block bb = gimple_bb (stmt);
++  gassign *op = m68k_single_def (gimple_assign_rhs1 (stmt), bb);
++  while (op && gimple_assign_cast_p (op))
++    op = m68k_single_def (gimple_assign_rhs1 (op), bb);
++  if (!op)
++    return false;
++  tree type = TREE_TYPE (gimple_assign_lhs (op));
++  tree_code code = gimple_assign_rhs_code (op);
++  if ((code != BIT_IOR_EXPR && code != BIT_AND_EXPR)
++      || !INTEGRAL_TYPE_P (type) || TYPE_PRECISION (type) != 8)
++    return false;
++  for (int num = 1; num <= 2; num++)
++    {
++      bool inverted = false;
++      gassign *def = m68k_single_def (gimple_op (op, num), bb);
++      while (def && (gimple_assign_cast_p (def)
++		     || gimple_assign_rhs_code (def) == BIT_NOT_EXPR))
++	{
++	  if (TYPE_PRECISION (TREE_TYPE (gimple_assign_lhs (def))) < 8)
++	    return false;
++	  inverted ^= !gimple_assign_cast_p (def);
++	  def = m68k_single_def (gimple_assign_rhs1 (def), bb);
++	}
++      if (def && gimple_assign_rhs_code (def) == LSHIFT_EXPR
++	  && integer_onep (gimple_assign_rhs1 (def))
++	  && INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_lhs (def)))
++	  && TYPE_PRECISION (TREE_TYPE (gimple_assign_lhs (def))) >= 8
++	  && TREE_CODE (gimple_assign_rhs2 (def)) == SSA_NAME
++	  && INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_rhs2 (def)))
++	  && !m68k_masked_p (gimple_assign_rhs2 (def))
++	  && inverted == (code == BIT_AND_EXPR))
++	{
++	  *b = { op, def, num };
++	  return true;
++	}
++    }
++  return false;
++}
++
++unsigned int
++pass_m68k_bit_numbers::execute (function *fun)
++{
++  auto_vec<m68k_changed_bit> bits;
++  m68k_changed_bit b;
++  basic_block bb;
++  FOR_EACH_BB_FN (bb, fun)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      if (m68k_find_changed_bit (gsi_stmt (gsi), &b))
++	bits.safe_push (b);
++  if (bits.is_empty ())
++    return 0;
++
++  /* Ask for all ranges before anything changes.  */
++  calculate_dominance_info (CDI_DOMINATORS);
++  gimple_ranger *ranger = enable_ranger (fun);
++  auto_vec<m68k_changed_bit> small;
++  for (auto &x : bits)
++    {
++      tree n = gimple_assign_rhs2 (x.shift);
++      int_range_max vr;
++      if (ranger->range_of_expr (vr, n, x.shift)
++	  && !vr.undefined_p () && !vr.varying_p ()
++	  && wi::ge_p (vr.lower_bound (), 0, TYPE_SIGN (TREE_TYPE (n)))
++	  && wi::le_p (vr.upper_bound (), 7, TYPE_SIGN (TREE_TYPE (n))))
++	small.safe_push (x);
++    }
++  disable_ranger (fun);
++
++  for (auto &x : small)
++    {
++      gimple_stmt_iterator gsi = gsi_for_stmt (x.op);
++      location_t loc = gimple_location (x.shift);
++      auto add = [&] (tree_code code, tree type, tree from)
++	{
++	  gassign *g = gimple_build_assign (make_ssa_name (type), code, from);
++	  gimple_set_location (g, loc);
++	  gsi_insert_before (&gsi, g, GSI_SAME_STMT);
++	  return gimple_assign_lhs (g);
++	};
++      tree n = add (NOP_EXPR, unsigned_char_type_node,
++		    gimple_assign_rhs2 (x.shift));
++      gcall *call = gimple_build_call (m68k_bit_decl, 1, n);
++      tree bit = make_ssa_name (unsigned_char_type_node);
++      gimple_call_set_lhs (call, bit);
++      gimple_set_location (call, loc);
++      gsi_insert_before (&gsi, call, GSI_SAME_STMT);
++      if (gimple_assign_rhs_code (x.op) == BIT_AND_EXPR)
++	bit = add (BIT_NOT_EXPR, unsigned_char_type_node, bit);
++      tree type = TREE_TYPE (gimple_assign_lhs (x.op));
++      if (!useless_type_conversion_p (type, unsigned_char_type_node))
++	bit = add (NOP_EXPR, type, bit);
++      gimple *old = SSA_NAME_DEF_STMT (gimple_op (x.op, x.num));
++      gimple_set_op (x.op, x.num, bit);
++      update_stmt (x.op);
++      if (dump_file)
++	print_gimple_stmt (dump_file, call, 0);
++      /* What computed the bit before is no longer used.  */
++      for (bool last = false; !last; )
++	{
++	  gimple *next = (old == x.shift
++			  ? NULL : SSA_NAME_DEF_STMT (gimple_assign_rhs1 (old)));
++	  last = !next;
++	  gsi = gsi_for_stmt (old);
++	  gsi_remove (&gsi, true);
++	  release_defs (old);
++	  old = next;
++	}
++    }
++  return 0;
++}
++
++} // anon namespace
++
++static gimple_opt_pass *
++make_pass_m68k_bit_numbers (gcc::context *ctxt)
++{
++  return new pass_m68k_bit_numbers (ctxt);
++}
++
+ namespace {
+ 
+ const pass_data pass_data_m68k_sums =
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -120,6 +120,7 @@
+    (UNSPEC_HIGH_BYTE 9)
+    (UNSPEC_DIVU 10)
+    (UNSPEC_BYTES 11)
++   (UNSPEC_BIT 12)
+   ])
+ 
+ ;; UNSPEC_VOLATILE usage:
+@@ -5552,6 +5553,34 @@
+   ""
+   "bclr %1,%0"
+   [(set_attr "type" "bitrw")])
++
++;; 1 << N, with N known to be 0 to 7: see pass_m68k_bit_numbers.
++(define_insn "m68k_bit"
++  [(set (match_operand:QI 0 "register_operand" "=&d")
++	(unspec:QI [(match_operand:QI 1 "register_operand" "d")] UNSPEC_BIT))]
++  ""
++{
++  return (TARGET_COLDFIRE ? "moveq #1,%0\;lsl%.l %1,%0"
++	  : "moveq #1,%0\;lsl%.b %1,%0");
++})
++
++(define_insn "*bsetmemqi_bit"
++  [(set (match_operand:QI 0 "memory_operand" "+m")
++	(ior:QI (unspec:QI [(match_operand:QI 1 "register_operand" "d")]
++			   UNSPEC_BIT)
++		(match_dup 0)))]
++  ""
++  "bset %1,%0"
++  [(set_attr "type" "bitrw")])
++
++(define_insn "*bclrmemqi_bit"
++  [(set (match_operand:QI 0 "memory_operand" "+m")
++	(and:QI (not:QI (unspec:QI [(match_operand:QI 1 "register_operand" "d")]
++				   UNSPEC_BIT))
++		(match_dup 0)))]
++  ""
++  "bclr %1,%0"
++  [(set_attr "type" "bitrw")])
+ 
+ ;; Without a mask the bit number has to be known to be 0 to 7: the insns
+ ;; ignore its other bits (PR 126121), and combine makes this form for all
+--- a/libgcc/config/m68k/lb1sf68.S
++++ b/libgcc/config/m68k/lb1sf68.S
+@@ -2453,12 +2453,12 @@
+ 
+ Lcmpdf$a$nf:
+ 	tstl	d1
+-	bne	Ld$inop
++	bne	Lcmpd$inop
+ 	bra	Lcmpdf$0
+ 
+ Lcmpdf$b$nf:
+ 	tstl	d3
+-	bne	Ld$inop
++	bne	Lcmpd$inop
+ 	bra	Lcmpdf$1
+ 
+ Lcmpd$inop:

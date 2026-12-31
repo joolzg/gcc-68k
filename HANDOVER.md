@@ -1,6 +1,6 @@
 # Handover, 31 December 2026
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 22. Patches 15 to 17 and 22 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 24. Patches 15 to 17, 22 and 23 fix
 wrong-code bugs of GCC itself. All six games are built with the installed compiler. Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
 
@@ -20,7 +20,7 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 
 In the games: the C code of Galaga takes about 53,600 cycles per game step (54,282 before patch 14), Pheonix 10,518 to 10,815.
 
-| Game | Built with patches 01 to 22 | Tested by running |
+| Game | Built with patches 01 to 24 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
@@ -48,11 +48,7 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
    | no text yet | 22 | our own bugs in [BUGS.md](BUGS.md), and our fixes for PR 129298 and 129851, for which GCC has none |
    | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
 
-4. **`bclr` and `bset` for small bit numbers.** `psg[7] &= ~(1 << channel)` in the sound code of Asteroids and BattleZone takes three
-   instructions since patch 22, because `bclr` on memory gives a wrong result for bit numbers above 7. It is 36 cycles when all sounds
-   play. GCC knows that `channel` is at most 2, but forgets it before it chooses the instruction. `channel & 7` in the source does
-   not help, GCC removes it. So the compiler has to pass on what it knows about the number when it expands `1 << n`.
-5. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. `build/work/dead.py all 20 <folder>`
+4. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. `build/work/dead.py all 20 <folder>`
    lists instructions whose result is not needed: about 2% in the games. Tried without success: register pairs of the Z80 as plain
    numbers (Galaga 9% slower), and `window + best_len` outside the loop of zlib (0.8% in zlib, nothing elsewhere). Do not go on with saving
    registers: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
@@ -60,7 +56,7 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r23a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r24a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
@@ -69,29 +65,29 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r22f` in it is
-the installed compiler, with patches 01 to 22, to compare with. The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r23a`:
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r23c` in it is
+the installed compiler, with patches 01 to 24 (24 is only libgcc), to compare with. The user wants at most 4 cores in use for tests, all of them
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r24a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r23a r22f 1090000` | **All of the checks below**, on 4 cores, results in `build/work/cr23a`. Use a new seed every time |
-| `bash build/work/chk.sh r23a r22f 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r23a -B$PWD/opt/r23a/` | Galaga in Hatari. `galdyn/r23a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r23a -B$PWD/build/work/opt/r23a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r23a` | Code of all games in `as/r23a`. Use it with `bench/saved.py`, and `diff -rq` it with `as/r22f` to see if a change affects the games |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r23a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r23a $PWD/build/work/opt/w23a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `bash build/work/fullchk.sh r24a r23c 1100000` | **All of the checks below**, on 4 cores, results in `build/work/cr24a`. Use a new seed every time |
+| `bash build/work/chk.sh r24a r23c 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r24a -B$PWD/opt/r24a/` | Galaga in Hatari. `galdyn/r24a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r24a -B$PWD/build/work/opt/r24a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r24a` | Code of all games in `as/r24a`. Use it with `bench/saved.py`, and `diff -rq` it with `as/r23c` to see if a change affects the games |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r24a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r24a $PWD/build/work/opt/w24a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r23a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r23a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r24a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpu3.sh r24a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w23a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w24a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
@@ -107,6 +103,8 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
   bugs, and our optimizations made one of them more frequent. On 30 December 2026 the list had 70 bugs for
   m68k. For patch 22 the wrong-code bugs of all CPUs were read too, as far as they are in GCC 16. PR 129742 (an argument below the stack
   pointer) is not in GCC 16. The example of PR 128820 works with and without our fix: we only saw the mistake in the source.
+- **Fixing one bug can uncover a worse one.** Patch 22 took a wrong `bclr` away, and then a `bfclr` of the 68020 took its place that wrote
+  into other memory. The test had only used masked bit numbers. Test the values that the bug needs, on every CPU.
 - **An example that does not compile is not tested.** PR 129298 was "the same at all levels" because it needed a header. Look at what
   does not build, and at tests that stop at a time limit.
 - **An instruction that steps a register** (`(%a0)+`) may use the same register in its other address in RTL, but the 68000 does it
@@ -120,6 +118,8 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
 - **`-B<folder>/`** silently uses the installed compiler when there is no `cc1` in the folder.
 - **`m68k-linux-gnu-gcc` in `/usr/bin`** is the one of Ubuntu. Its libgcc does not work on a 68000. Put `toolchain/bin` first in
   `PATH`.
+- **`float68000.S` and `double68000.S`** in libgcc are copies of the files in `runtime/` of the clang-68k project, with a header. When they
+  change there, copy them again and run `bench/cpu/fpu.sh`.
 - **libgcc** belongs to the compiler since patch 09. `bench/rebuild.sh` installs both. `mkv.sh` takes the installed libgcc, so
   that is not enough for a change in libgcc itself. `bench/cpu/libgcc.sh` makes one with the trial compiler.
 - **`/tmp` has a quota.** Dumps with `-da` and `-g` can be gigabytes. When it is full, tests stop with strange results.
@@ -137,5 +137,5 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
 - `reports/` is not committed unless the user asks. It is only on this computer.
 - Judge optimizations on real programs, not only on the small benchmarks.
 
-To go back: `build/work/backup21` has the compiler before patch 22, `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
+To go back: `build/work/backup22` has the compiler before patches 23 and 24, `build/work/backup21` has the compiler before patch 22, `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
 and the games built with it.

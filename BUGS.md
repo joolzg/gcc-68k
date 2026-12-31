@@ -3,7 +3,7 @@
 Bugs that we found ourselves in GCC 16.2, so without a number (PR) of GCC's bug list. Bugs that others reported have their
 number at the start of the patches, most of them in `patches/22-fix-known-bugs.patch`.
 
-State: *fixed* = in patch 22. "Reported" says if GCC knows about it; before a report,
+State: *fixed* = in patch 22, or 23 where it says so. "Reported" says if GCC knows about it; before a report,
 search their list once more, as it was not searched for these bugs. GCC takes no patches written by an AI, so a report has to be
 in your own words.
 
@@ -29,12 +29,14 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 | 8 | `__subsf3`, `__addsf3`: the result zero is -0 if the first number is negative | `-2.0f + 2.0f` | yes, 68000 | fixed | no |
 | 9 | `__gtxf2`, `__gexf2` (`long double`): true if a number is NaN | `nan > 1.0L` | yes, 68000 | fixed, with PR 128893 | no |
 | 10 | `__divdf3`: the bit that says that a result is not exact is lost, so the last bit of a division is sometimes wrong | `0x1.fffffffffffffp+0 / 0x1.ffffffffffffep+0` gives 1.0 | yes, 68000, 18 of 1000 difficult cases | fixed | no |
+| 12 | `__cmpdf2`: infinity compared with a NaN whose high 32 bits are those of infinity gives "greater" and not "unordered" | `INFINITY > nan` with the NaN `0x7ff0000000000001`. The usual NaN is `0x7fffffffffffffff` and works | yes, 68000 | fixed in patch 23 | no |
 
 ## 2. Bugs of other CPUs only
 
 | # | Bug | Example | Seen to fail | State | Reported |
 |---|---|---|---|---|---|
 | 3 | `fix_truncdfsi2`, `hi2`, `qi2` (68040): the same with the two scratch registers of a conversion to an integer in memory | `p[i] = d;` with `int *p; double d;` | no, found by reading | fixed | no |
+| 13 | 68020 to 68060: clearing bit `n` of a byte in memory, with `n` of 8 or more, clears a bit in the memory **in front of** the byte. The combiner makes a bit-field of it, and `bfclr` takes any position. The byte should stay the same. In the original compiler it is a wrong bit in the byte itself (PR 126121); patch 22 fixed that and so uncovered this one | `*p &= ~(1 << n);` with `unsigned char *p` | yes, 68020, 68040 | fixed in patch 23 | no |
 
 ## 3. Not a bug on Linux, but wrong for us
 

@@ -31,6 +31,8 @@ It downloads the sources, checks them and applies `patches/`:
 | 20 | Loops that look for something, as `memchr`, step the pointer while they compare, and end with one `dbcc`. Fixes two compiler crashes and `__builtin_eh_return` |
 | 21 | Knows which bits of a register are set when only a byte of it changes. Tests with a known answer go away, and the code behind them: Galaga is 3% smaller. Sums of bytes stay in one register |
 | 22 | Known bugs of GCC that can give wrong programs, for all 680x0 and ColdFire CPUs, and mistakes in the software floating point of libgcc. [BUGS.md](BUGS.md) has those that we found ourselves, and what is left |
+| 23 | `bset` and `bclr` for a bit in memory where GCC knows that its number is 0 to 7. Bugs: on a 68020 to 68060, clearing a bit with a number above 7 could damage other memory (since patch 22), and comparing infinity with some NaN values |
+| 24 | `float` and `double` on the 68000 and 68010: multiplication takes less than half the time, the others 30 to 40% less. The routines come from the clang-68k project |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
