@@ -11,26 +11,27 @@ things stand, what is open, and what went wrong before.
 
 Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer is better.
 
-| Program | Our GCC | rg-cc 0.12.59 | Difference |
-|---|--:|--:|--:|
-| CoreMark, 10 rounds | 26,986,362 | 30,996,514 | -12.9% |
-| zlib, compressing 100,000 bytes | 173,533,396 | 233,696,134 | -25.7% |
-| zlib, decompressing them | 17,667,566 | 20,644,696 | -14.4% |
-| Doom8088ST, 128 pictures | 324,833,336 | 378,854,986 | -14.3% |
+| Program | Our GCC | Original GCC | Difference | rg-cc 0.12.59 | Difference |
+|---|--:|--:|--:|--:|--:|
+| CoreMark, 10 rounds | 26,986,362 | 32,084,930 | -15.9% | 30,996,514 | -12.9% |
+| zlib, compressing 100,000 bytes | 173,533,396 | 220,535,416 | -21.3% | 233,696,134 | -25.7% |
+| zlib, decompressing them | 17,667,566 | 20,540,006 | -14.0% | 20,644,696 | -14.4% |
+| Doom8088ST, 128 pictures | 324,833,336 | 385,667,496 | -15.8% | 378,854,986 | -14.3% |
 
-In the games: the C code of Galaga takes about 53,200 cycles per game step (54,282 before patch 14), Pheonix 10,012 to 10,215 (10,522 to 10,815 before patch 26, 10,246 to 10,481 before patch 27).
-Patch 29 makes the code 4 to 7% smaller at the same speed: the program of Galaga went from 104,708 to 100,036 bytes, the code of Pheonix from 56,560 to 52,992.
+In the games: the C code of Galaga takes about 53,200 cycles per game step (59,279 with the original GCC), Pheonix 10,012 to 10,215
+(11,720 to 12,005), the sound of BattleZone 2,811 (3,552). [README.md](README.md) has the sizes too. To measure the original again, use
+the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/opt/orig/`; `opt/inst/` is the installed compiler.
 
 | Game | Built with patches 01 to 30 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
-| Asteroids, BattleZone, Tempest | yes | **no** |
-| StarWars | yes | yes in Hatari, an earlier version |
+| BattleZone | yes | yes in Hatari, the user listened to the sound |
+| Asteroids, Tempest, StarWars | yes | started in Hatari on 1 January and they looked right. The user did not say yet if everything was good, mainly the sound |
 
 ## Open work, in this order
 
-1. **Play Asteroids, BattleZone and Tempest** for a while.
+1. **Asteroids, Tempest and StarWars:** ask the user if they played well, see above.
 2. **Known bugs of GCC:** patch 22 fixes about 70 from GCC's list, for all 680x0 and ColdFire CPUs, and those we found ourselves.
    [BUGS.md](BUGS.md) has our own bugs and what is left. New bugs go in there at once. Bugs of the 68000 come first.
 3. **Send the bug reports.** The texts are in `reports/`. The user sends them, in their own words: GCC has
@@ -49,12 +50,27 @@ Patch 29 makes the code 4 to 7% smaller at the same speed: the program of Galaga
    | no text yet | 22 | our own bugs in [BUGS.md](BUGS.md), and our fixes for PR 129298 and 129851, for which GCC has none |
    | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
 
-4. **More speed.** `build/work/ex/h/flags.sh <version> <flag>...` switches GCC's own optimizations off one by one. That is how patch 30 was found: some of them are for CPUs with many registers. Still open there: `-fno-tree-fre` (Doom 0.2% faster, CoreMark 2.5% slower) and `-fno-tree-dominator-opts` (CoreMark 0.6% faster, Doom 0.3% slower). `-flto` works and the games play the same with it: Doom 3.9% faster, the C code of Galaga 0.9%, Pheonix 0.1%, but zlib 0.4 to 11% slower. It is not in use, the user decides that per game. Make a profile of Doom, Galaga and Pheonix and take the most expensive pattern that is left. For Pheonix:
-   `build/work/ph/php` is the game with a profile, `ph/top.py` lists the functions, `hot.py` shows their code. An idea that is open: checks
-   if an address is in a range, `add.l #-16384,%d1 ; cmp.l #4095,%d1`, can be done with `lea` and `cmp.w` (10 places in Pheonix, a few cycles). `build/work/dead.py all 20 <folder>`
-   lists instructions whose result is not needed: about 2% in the games. Tried without success: places in low memory as extra registers (`$800.w` costs the same as `8(%sp)`, at most 0.2%, measured with `build/work/d8.py`; the user dropped it), `(a0)+` for loops that read the next character first (16 places in the games, only when text is printed), register pairs of the Z80 as plain
-   numbers (Galaga 9% slower), and `window + best_len` outside the loop of zlib (0.8% in zlib, nothing elsewhere). Do not go on with saving
-   registers: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
+4. **More speed.** Ways to find something:
+   - Make a profile of Doom, Galaga and Pheonix and take the most expensive pattern that is left. For Pheonix: `build/work/ph/php` is the
+     game with a profile, `ph/top.py` lists the functions, `hot.py` shows their code.
+   - `build/work/ex/h/flags.sh <version> <flag>...` switches GCC's own optimizations off one by one. That is how a part of patch 30 was
+     found: some of them are for CPUs with many registers. Then find out *which part* does the harm, as a flag is mostly good and bad.
+     Still open: `-fno-tree-fre` (Doom 0.2% faster, CoreMark 2.5% slower) and `-fno-tree-dominator-opts` (CoreMark 0.6% faster, Doom
+     0.3% slower).
+   - `build/work/dead.py all 20 <folder>` lists instructions whose result is not needed: about 2% in the games.
+
+   Open ideas:
+   - Checks if an address is in a range, `add.l #-16384,%d1 ; cmp.l #4095,%d1`, can be done with `lea` and `cmp.w` (10 places in Pheonix, a
+     few cycles).
+   - `-flto` works and the games play the same with it. The README has the numbers. It is not in use, the user decides that per game.
+
+   Tried without success, do not start again:
+   - Places in low memory as extra registers. `$800.w` costs the same as `8(%sp)`, so it is at most 0.2%, measured with
+     `build/work/d8.py`. The user dropped it, also for global variables.
+   - `(%a0)+` for loops that read the next character first (16 places in the games, only when text is printed).
+   - Register pairs of the Z80 as plain numbers (Galaga 9% slower).
+   - `window + best_len` outside the loop of zlib (0.8% in zlib, nothing elsewhere).
+   - Saving registers in another way: a perfect solution would gain about 1% in Doom, 0.5% in CoreMark and nothing in zlib.
 
 ## Changing the compiler
 
@@ -69,7 +85,8 @@ Patch 29 makes the code 4 to 7% smaller at the same speed: the program of Galaga
 ## Tests
 
 `build/work` has the setup for real programs and games. It is not in git and only on this computer. `r30k` in it is
-the installed compiler, with patches 01 to 30, to compare with. The user wants at most 4 cores in use for tests, all of them
+the installed compiler, with patches 01 to 30, to compare with. Its results on Linux are in `ex/repos/r30k-*`.
+The user wants at most 4 cores in use for tests, all of them
 together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r31a`:
 
 | Command | What it shows |
@@ -82,7 +99,7 @@ together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial c
 | `python3 -I build/work/overlap.py build/work/rgcc/as/r31a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
 | `bash build/work/pr/run.sh r31a $PWD/build/work/opt/w31a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
-| `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, both have failures because of the configuration. Half an hour each |
+| `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, with `test2` both give 789 ok and 2 not ok, because of the configuration. Up to half an hour each |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
@@ -153,5 +170,13 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
 `build/work/phst/new`, the copy of Pheonix for `cmpc.sh`, is older than the game. It is fine for comparing compilers. To test the real game,
 give `build/work/ph/ph` the `pheonix.bin` from its `build_atari`.
 
-To go back: `build/work/backup29` has the compiler before patch 30, `build/work/backup28` has the compiler before patch 29, `build/work/backup27` has the compiler before patch 28, `build/work/backup26` has the compiler before patch 27, `build/work/backup24` has the compiler before patches 25 and 26, `build/work/backup22` has the compiler before patches 23 and 24, `build/work/backup21` has the compiler before patch 22, `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
-and the games built with it.
+To go back, `build/work/` has older compilers. The number is that of the last patch in it:
+
+| Folder | Has the patches |
+|---|---|
+| `backup29`, `backup28`, `backup27`, `backup26` | 01 to 29, 28, 27, 26 |
+| `backup24` | 01 to 24 |
+| `backup22`, `backup21`, `backup20` | 01 to 22, 21, 20 |
+| `backup18`, `backup17`, `backup16` | 01 to 18, 17, 16 |
+| `backup14` | 01 to 14 |
+| `backup` | 01 to 12, with the games built with it |

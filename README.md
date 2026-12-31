@@ -6,7 +6,27 @@ Builds `m68k-linux-gnu-gcc` 16.2.0 (C and C++) with optimizations for the 68000,
     ./build.sh                      # installs in toolchain/, continues where it stopped
     export PATH="$PWD/toolchain/bin:$PATH"
 
-It downloads the sources, checks them and applies `patches/`:
+## What it brings
+
+Compared with the original GCC 16.2.0 (with patches 01 and 02, it does not work for a 68000 without them), at `-O2`, measured on
+1 January 2027 with all 30 patches. Cycles on an emulated 68000 without the wait states of the ST, only Galaga has them.
+
+| Program | Original, cycles | Ours, cycles | Time | Original, bytes | Ours, bytes | Size |
+|---|--:|--:|--:|--:|--:|--:|
+| zlib, compressing 100,000 bytes | 220,535,416 | 173,533,396 | -21% | 53,981 | 49,925 | -8% |
+| zlib, decompressing them | 20,540,006 | 17,667,566 | -14% | | | |
+| Sound of BattleZone | 3,552 | 2,811 | -21% | | | |
+| CoreMark, 10 rounds | 32,084,930 | 26,986,362 | -16% | 13,000 | 10,874 | -16% |
+| Doom8088ST, 128 pictures | 385,667,496 | 324,833,336 | -16% | 149,142 | 138,262 | -7% |
+| Pheonix, C code per step | 12,005 | 10,215 | -15% | 63,172 | 52,872 | -16% |
+| Galaga, C code per step | 59,279 | 53,233 | -10% | 68,534 | 53,894 | -21% |
+
+The slowest step of Pheonix went from 216,420 to 144,694 cycles. The C code of Tempest is 14% smaller, of BattleZone 12%, of
+Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
+
+## The patches
+
+`build.sh` downloads the sources, checks them and applies `patches/`:
 
 | Patch | What it does |
 |---|---|
@@ -56,6 +76,12 @@ for calls through a pointer or to assembler code, use an attribute on the functi
     uint8_t (*read)(void *user, uint16_t address) __attribute__((regparm));
 
 Mixing the two kinds is a compile error.
+
+## Options worth trying
+
+- **`-flto`** optimizes all files together. Doom is 3.9% faster with it, CoreMark 1.2%, the C code of Galaga 0.9% and Pheonix 0.1%, but
+  zlib is up to 11% slower. Measured before patch 30.
+- **`-O3`** makes CoreMark 0.9% faster with 32% more code, and Doom and zlib slightly slower. It is for single files with small loops.
 
 ## Changing the compiler
 
