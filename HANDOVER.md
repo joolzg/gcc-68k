@@ -48,8 +48,10 @@ In the games: the C code of Galaga takes about 53,600 cycles per game step (54,2
    | no text yet | 22 | our own bugs in [BUGS.md](BUGS.md), and our fixes for PR 129298 and 129851, for which GCC has none |
    | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
 
-4. **The sound code of Asteroids and BattleZone** can get `bclr` back: `TONE_ON(channel & 7)`. Without the mask patch 22 has to use
-   three instructions, because `bclr` on memory gives a wrong result for bit numbers above 7. It is 36 cycles when all sounds play.
+4. **`bclr` and `bset` for small bit numbers.** `psg[7] &= ~(1 << channel)` in the sound code of Asteroids and BattleZone takes three
+   instructions since patch 22, because `bclr` on memory gives a wrong result for bit numbers above 7. It is 36 cycles when all sounds
+   play. GCC knows that `channel` is at most 2, but forgets it before it chooses the instruction. `channel & 7` in the source does
+   not help, GCC removes it. So the compiler has to pass on what it knows about the number when it expands `1 << n`.
 5. **More speed.** Make a profile of Doom and Galaga and take the most expensive pattern that is left. `build/work/dead.py all 20 <folder>`
    lists instructions whose result is not needed: about 2% in the games. Tried without success: register pairs of the Z80 as plain
    numbers (Galaga 9% slower), and `window + best_len` outside the loop of zlib (0.8% in zlib, nothing elsewhere). Do not go on with saving
