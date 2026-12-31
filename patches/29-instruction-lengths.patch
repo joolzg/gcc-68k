@@ -1,0 +1,272 @@
+How long an instruction is, and code that is optimized for size.
+
+GCC has limits for how much code it copies, to have one jump less or to
+return before the registers are saved.  They are in bytes and need the
+length attribute, that this port does not have: every instruction counted
+as 0 bytes, and there was no limit.  Estimate the length for these limits.
+Loops may still grow by 24 bytes for a jump less in every round, that is
+what keeps the speed.  Games are 4 to 7% smaller and as fast as before,
+Doom is 4% and the Linux kernel at -O2 more than 6% smaller.
+
+With -Os:
+- shrink-wrapping also has a limit for all blocks together
+- no moveq #0,d0 ; move.l d0,-(sp) for clr.l -(sp), which is shorter
+- a register that is needed after a call is saved by the function, not
+  around every call
+
+For a constant of 16 bits, pea 9.w takes 16 cycles and move.l d0,-(sp) 12,
+so a register for it saves 4 cycles and not 8.
+
+--- a/gcc/bb-reorder.cc
++++ b/gcc/bb-reorder.cc
+@@ -1372,12 +1372,18 @@
+ 
+   if (code_may_grow && optimize_bb_for_speed_p (bb))
+     max_size *= param_max_grow_copy_bb_insns;
++#ifdef INSN_LENGTH_ESTIMATE
++  /* A loop that is copied this way has one jump less in every round, that is
++     worth a little more than the length of a jump.  */
++  else if (!code_may_grow && optimize_bb_for_speed_p (bb))
++    max_size *= 6;
++#endif
+ 
+   FOR_BB_INSNS (bb, insn)
+     {
+       if (INSN_P (insn))
+ 	{
+-	  size += get_attr_min_length (insn);
++	  size += get_insn_copy_length (insn);
+ 	  if (size > max_size)
+ 	    break;
+ 	}
+@@ -1406,7 +1412,7 @@
+   start_sequence ();
+   rtx_code_label *label = emit_label (gen_label_rtx ());
+   rtx_insn *jump = emit_jump_insn (targetm.gen_jump (label));
+-  length = get_attr_min_length (jump);
++  length = get_insn_copy_length (jump);
+   end_sequence ();
+ 
+   gcc_assert (length < INT_MAX);
+@@ -2716,7 +2722,7 @@
+   FOR_BB_INSNS (bb, insn)
+     if (INSN_P (insn))
+       {
+-	max_size -= get_attr_min_length (insn);
++	max_size -= get_insn_copy_length (insn);
+ 	if (max_size < 0)
+ 	   return false;
+       }
+--- a/gcc/final.cc
++++ b/gcc/final.cc
+@@ -410,6 +410,18 @@
+ {
+   return get_attr_length_1 (insn, insn_min_length);
+ }
++
++/* The size of a given insn, to decide if copying it is worth it.  This may be
++   wrong: do not use it for anything that has to be exact.  */
++int
++get_insn_copy_length (rtx_insn *insn)
++{
++#ifdef INSN_LENGTH_ESTIMATE
++  if (!HAVE_ATTR_length)
++    return INSN_LENGTH_ESTIMATE (insn);
++#endif
++  return get_attr_min_length (insn);
++}
+ 
+ /* Code to handle alignment inside shorten_branches.  */
+ 
+--- a/gcc/output.h
++++ b/gcc/output.h
+@@ -48,6 +48,10 @@
+    get its actual length.  Otherwise, get its minimum length.  */
+ extern int get_attr_min_length (rtx_insn *);
+ 
++/* The size of a given insn, to decide if copying it is worth it.  Without a
++   length attribute this is what the target estimates.  */
++extern int get_insn_copy_length (rtx_insn *);
++
+ /* Make a pass over all insns and compute their actual lengths by shortening
+    any branches of variable length if possible.  */
+ extern void shorten_branches (rtx_insn *);
+--- a/gcc/shrink-wrap.cc
++++ b/gcc/shrink-wrap.cc
+@@ -511,10 +511,12 @@
+    edges are complex and come from a block that does not require a prologue
+    (we cannot redirect such edges), or if the block is too big to copy.
+    PRO is the basic block before which we would put the prologue, MAX_SIZE is
+-   the maximum size block we allow to be copied.  */
++   the maximum size block we allow to be copied, and when optimizing for size
++   also the maximum of all of them together, for which TOTAL has the sum.  */
+ 
+ static bool
+-can_dup_for_shrink_wrapping (basic_block bb, basic_block pro, unsigned max_size)
++can_dup_for_shrink_wrapping (basic_block bb, basic_block pro, unsigned max_size,
++			     unsigned *total)
+ {
+   if (!can_duplicate_block_p (bb))
+     return false;
+@@ -532,11 +534,20 @@
+   FOR_BB_INSNS (bb, insn)
+     if (NONDEBUG_INSN_P (insn))
+       {
+-	size += get_attr_min_length (insn);
++	size += get_insn_copy_length (insn);
+ 	if (size > max_size)
+ 	  return false;
+       }
+ 
++  /* Many small blocks are a lot of code too.  */
++  if (optimize_function_for_size_p (cfun)
++      && !dominated_by_p (CDI_DOMINATORS, bb, pro))
++    {
++      if (*total + size > max_size)
++	return false;
++      *total += size;
++    }
++
+   return true;
+ }
+ 
+@@ -781,6 +792,8 @@
+   unsigned max_grow_size = get_uncond_jump_length ();
+   max_grow_size *= param_max_grow_copy_bb_insns;
+ 
++  unsigned total_size = 0;
++
+   basic_block checked_pro = NULL;
+ 
+   while (pro != entry)
+@@ -801,7 +814,7 @@
+ 	break;
+ 
+       basic_block bb = vec.pop ();
+-      if (!can_dup_for_shrink_wrapping (bb, pro, max_grow_size))
++      if (!can_dup_for_shrink_wrapping (bb, pro, max_grow_size, &total_size))
+ 	while (!dominated_by_p (CDI_DOMINATORS, bb, pro))
+ 	  {
+ 	    gcc_assert (pro != entry);
+--- a/gcc/config/m68k/m68k-protos.h
++++ b/gcc/config/m68k/m68k-protos.h
+@@ -21,6 +21,7 @@
+ 
+ extern unsigned int m68k_data_alignment (const_tree, unsigned int);
+ #ifdef RTX_CODE
++extern int m68k_insn_length (rtx_insn *);
+ extern enum m68k_function_kind m68k_get_function_kind (tree);
+ extern HOST_WIDE_INT m68k_initial_elimination_offset (int from, int to);
+ 
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -815,6 +815,12 @@
+     SET_OPTION_IF_UNSET (&global_options, &global_options_set,
+ 			 param_ipa_sra_ptr_growth_factor, 1);
+ 
++  /* A register that is saved around every call needs 8 bytes for each, one
++     that the function saves is a bit in movem.  */
++  if (TUNE_68000_10 && !TARGET_COLDFIRE && optimize_size)
++    SET_OPTION_IF_UNSET (&global_options, &global_options_set,
++			 flag_caller_saves, 0);
++
+   /* With 16 bit integers this pass can move the stack pointer by 2 before the
+      registers are saved, which the unwind information cannot say:
+      PR 88160.  */
+@@ -6768,6 +6774,64 @@
+   return size;
+ }
+ 
++/* Estimate the length of INSN in bytes, to decide if it is worth copying.  */
++
++int
++m68k_insn_length (rtx_insn *insn)
++{
++  if (!NONDEBUG_INSN_P (insn))
++    return 0;
++  rtx pattern = PATTERN (insn);
++  if (GET_CODE (pattern) == USE || GET_CODE (pattern) == CLOBBER)
++    return 0;
++  if (GET_CODE (pattern) == ASM_INPUT)
++    return 4 * asm_str_count (XSTR (pattern, 0));
++  if (asm_noperands (pattern) >= 0)
++    return 4 * asm_str_count (decode_asm_operands (pattern, NULL, NULL, NULL,
++						   NULL, NULL));
++  if (JUMP_P (insn) && ANY_RETURN_P (pattern))
++    return 2;
++  if (CALL_P (insn))
++    return 6;
++
++  /* A jump with a comparison is two instructions.  */
++  int length = 2;
++  if (JUMP_P (insn))
++    {
++      if (simplejump_p (insn) || !any_condjump_p (insn))
++	return 4;
++      length = 6;
++    }
++
++  rtx set = JUMP_P (insn) ? pc_set (insn) : single_set (insn);
++  machine_mode mode = set ? GET_MODE (SET_DEST (set)) : VOIDmode;
++  int words = GET_MODE_SIZE (mode) > UNITS_PER_WORD ? 2 : 1;
++  bool moveq = set && GET_CODE (SET_SRC (set)) == CONST_INT;
++  subrtx_iterator::array_type array;
++  FOR_EACH_SUBRTX (iter, array, pattern, NONCONST)
++    {
++      const_rtx x = *iter;
++      if (MEM_P (x))
++	{
++	  const_rtx addr = XEXP (x, 0);
++	  if (CONSTANT_P (addr))
++	    length += 4;
++	  else if (GET_CODE (addr) == PLUS)
++	    length += 2;
++	  iter.skip_subrtxes ();
++	}
++      else if (CONST_INT_P (x))
++	{
++	  if (moveq ? !IN_RANGE (INTVAL (x), -128, 127)
++	      : !IN_RANGE (INTVAL (x), -8, 8))
++	    length += IN_RANGE (INTVAL (x), -32768, 32767) ? 2 : 4;
++	}
++      else if (CONSTANT_P (x) && GET_CODE (x) != LABEL_REF)
++	length += 4;
++    }
++  return length * words;
++}
++
+ /* Return size of INSN as attribute enum value.  */
+ enum attr_size
+ m68k_sched_attr_size (rtx_insn *insn)
+@@ -9902,9 +9966,19 @@
+   if (CONST_INT_P (src))
+     {
+       if (MEM_P (dest) && (mode == SImode || mode == HImode || mode == QImode))
+-	add_use (NULL_RTX, INTVAL (src),
+-		 { insn, &SET_SRC (set), position, 0,
+-		   mode == SImode ? 8 : 4, mode });
++	{
++	  int gain = mode == SImode ? 8 : 4;
++	  /* clr is as short as a move from a register, and only slower.  */
++	  if (src == const0_rtx
++	      && optimize_bb_for_size_p (BLOCK_FOR_INSN (insn)))
++	    return;
++	  /* pea 9.w takes 16 cycles, move.l d0,-(sp) takes 12.  */
++	  if (src != const0_rtx && push_operand (dest, SImode)
++	      && IN_RANGE (INTVAL (src), -0x8000, 0x7fff))
++	    gain = 4;
++	  add_use (NULL_RTX, INTVAL (src),
++		   { insn, &SET_SRC (set), position, 0, gain, mode });
++	}
+       return;
+     }
+ 
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -968,3 +968,6 @@
+ extern int m68k_sched_indexed_address_bypass_p (rtx_insn *, rtx_insn *);
+ 
+ #define CPU_UNITS_QUERY 1
++
++/* There is no length attribute.  */
++#define INSN_LENGTH_ESTIMATE(INSN) m68k_insn_length (INSN)

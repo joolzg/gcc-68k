@@ -37,6 +37,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 26 | Constants in loops: `btst` with the bit number in a register, and when no register is free, one that the loop does not use is saved before the loop and restored after it. The game logic of Pheonix is 3% faster. Bug of patch 20: `-mpcrel` made stores that do not exist |
 | 27 | A counter in memory is changed there: `subq.w #1,x` and not four instructions. Also `-(%a0)` for stores from high to low addresses, no `btst` when an `and` before it already gave the answer, and an address that a loop rarely needs is only calculated then. The game logic of Pheonix is 2% faster |
 | 28 | An address that a loop only copies in two parts is calculated there too, `cmp.w #4095,%a0` in a loop gets its constant in a free register, and `move.l %a0,%d0` with `add.l #1000,%d0` becomes a `lea`. Pheonix is 0.5% faster |
+| 29 | GCC did not know how long an instruction is, so its limits for copied code did nothing. Now the games are 4 to 7% smaller and as fast as before. Better code with `-Os` |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
@@ -74,6 +75,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests, with `GEN=fuzzvars.py` variables that are changed in memory and stores from high to low addresses |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
+| `linux.sh name gcc-prefix boot\|test\|test2 Os\|O2` | Builds [Linux for the Atari ST](https://github.com/udoschneider/stlx) and starts it in Hatari, `test` and `test2` with the tests that Linux has for itself. `linux-log.py` compares the results of two compilers |
 | `restored.py files.s` | Every function gives the registers of the caller back with the right values, on every path to `rts` |
 
 `bench/cpu/` has the tests for all 13 kinds of 68k CPU, from the 68000 to ColdFire with an FPU. They run in

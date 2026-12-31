@@ -3,7 +3,7 @@
 Bugs that we found ourselves in GCC 16.2, so without a number (PR) of GCC's bug list. Bugs that others reported have their
 number at the start of the patches, most of them in `patches/22-fix-known-bugs.patch`.
 
-State: *fixed* = in patch 22, or 23 where it says so. "Reported" says if GCC knows about it; before a report,
+State: *fixed* = in patch 22, or 23 or 29 where it says so. "Reported" says if GCC knows about it; before a report,
 search their list once more, as it was not searched for these bugs. GCC takes no patches written by an AI, so a report has to be
 in your own words.
 
@@ -19,6 +19,7 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 | 2 | `ashrdi_const32_mem`: the scratch register can be the index register of the address that is written after it | `p[i] = *q >> 32;` with `long long` | no, found by reading | fixed | no |
 | 4 | `ashldi_sexthi`: the scratch register can be the address register of the result | `*p = (long long)*q << 32;` with `short *q` | no, found by reading | fixed | no |
 | 5 | `ashldi_sexthi` with `*--p`: the low half is cleared before the source is read, wrong if they overlap | `*--p = (long long)*q << 32;` | no, found by reading | fixed | no |
+| 14 | There is no `length` attribute, so every instruction counts as 0 bytes. The limits for copied code in `bb-reorder.cc` and `shrink-wrap.cc` never apply. No wrong programs, but 4 to 7% more code | any large program with `-O2` | yes, 68000 | fixed, with an estimate | no |
 
 ### Software floating point (libgcc), all CPUs without an FPU
 

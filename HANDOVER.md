@@ -1,6 +1,6 @@
 # Handover, 31 December 2026
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 28. Patches 15 to 17, 22 and 23 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 29. Patches 15 to 17, 22 and 23 fix
 wrong-code bugs of GCC itself. All six games are built with the installed compiler. Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
 
@@ -13,14 +13,15 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 
 | Program | Our GCC | rg-cc 0.12.59 | Difference |
 |---|--:|--:|--:|
-| CoreMark, 10 rounds | 27,439,146 | 30,996,514 | -11.5% |
-| zlib, compressing 100,000 bytes | 174,174,868 | 233,696,134 | -25.5% |
-| zlib, decompressing them | 17,783,296 | 20,644,696 | -13.9% |
-| Doom8088ST, 128 pictures | 325,832,644 | 378,854,986 | -14.0% |
+| CoreMark, 10 rounds | 27,446,962 | 30,996,514 | -11.5% |
+| zlib, compressing 100,000 bytes | 174,257,860 | 233,696,134 | -25.4% |
+| zlib, decompressing them | 17,782,094 | 20,644,696 | -13.9% |
+| Doom8088ST, 128 pictures | 326,085,736 | 378,854,986 | -13.9% |
 
-In the games: the C code of Galaga takes about 53,400 cycles per game step (54,282 before patch 14), Pheonix 10,015 to 10,217 (10,522 to 10,815 before patch 26, 10,246 to 10,481 before patch 27).
+In the games: the C code of Galaga takes about 53,400 cycles per game step (54,282 before patch 14), Pheonix 10,013 to 10,215 (10,522 to 10,815 before patch 26, 10,246 to 10,481 before patch 27).
+Patch 29 makes the code 4 to 7% smaller at the same speed: the program of Galaga went from 104,708 to 100,036 bytes, the code of Pheonix from 56,560 to 52,992.
 
-| Game | Built with patches 01 to 28 | Tested by running |
+| Game | Built with patches 01 to 29 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
@@ -48,7 +49,7 @@ In the games: the C code of Galaga takes about 53,400 cycles per game step (54,2
    | no text yet | 22 | our own bugs in [BUGS.md](BUGS.md), and our fixes for PR 129298 and 129851, for which GCC has none |
    | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
 
-4. **More speed.** Make a profile of Doom, Galaga and Pheonix and take the most expensive pattern that is left. For Pheonix:
+4. **More speed.** `-flto` works and the games play the same with it: Doom 3.9% faster, the C code of Galaga 0.9%, Pheonix 0.1%, but zlib 0.4 to 11% slower. It is not in use, the user decides that per game. Make a profile of Doom, Galaga and Pheonix and take the most expensive pattern that is left. For Pheonix:
    `build/work/ph/php` is the game with a profile, `ph/top.py` lists the functions, `hot.py` shows their code. An idea that is open: checks
    if an address is in a range, `add.l #-16384,%d1 ; cmp.l #4095,%d1`, can be done with `lea` and `cmp.w` (10 places in Pheonix, a few cycles). `build/work/dead.py all 20 <folder>`
    lists instructions whose result is not needed: about 2% in the games. Tried without success: `(a0)+` for loops that read the next character first (16 places in the games, only when text is printed), register pairs of the Z80 as plain
@@ -58,7 +59,7 @@ In the games: the C code of Galaga takes about 53,400 cycles per game step (54,2
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r29a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r30a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
@@ -67,29 +68,30 @@ In the games: the C code of Galaga takes about 53,400 cycles per game step (54,2
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r28f` in it is
-the installed compiler, with patches 01 to 28, to compare with. The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r29a`:
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r29d` in it is
+the installed compiler, with patches 01 to 29, to compare with. The user wants at most 4 cores in use for tests, all of them
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r30a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r29a r28f 1500000` | **All of the checks below**, on 4 cores, results in `build/work/cr29a`. Use a new seed every time |
-| `bash build/work/chk.sh r29a r28f 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r29a -B$PWD/opt/r29a/` | Galaga in Hatari. `galdyn/r29a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r29a -B$PWD/build/work/opt/r29a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r29a` | Code of all games in `as/r29a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r28f` to see if a change affects the games |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r29a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r29a $PWD/build/work/opt/w29a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `bash build/work/fullchk.sh r30a r29d 1600000` | **All of the checks below**, on 4 cores, results in `build/work/cr30a`. Use a new seed every time |
+| `bash build/work/chk.sh r30a r29d 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r30a -B$PWD/opt/r30a/` | Galaga in Hatari. `galdyn/r30a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r30a -B$PWD/build/work/opt/r30a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r30a` | Code of all games in `as/r30a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r29d` to see if a change affects the games |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r30a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r30a $PWD/build/work/opt/w30a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
+| `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, both have failures because of the configuration. Half an hour each |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r29a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r29a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r30a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpu3.sh r30a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w29a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w30a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
@@ -98,6 +100,10 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
 
 ## What went wrong before
 
+- **Our programs all used `-O2`.** The Linux kernel uses `-Os`, and there our passes made some code longer: they only counted cycles. It also
+  showed that GCC had no lengths for instructions (patch 29). New kinds of programs find more than another profile of the old ones.
+- **Linux: failures in `stackinit`** only mean something if they stay with `CFLAGS_stackinit_kunit.o=-fno-defer-pop`. The test wants the stack
+  pointer to be the same in two calls, which GCC does not promise.
 - **`tail --pid` does not wait on this computer.** Use `while kill -0 PID; do sleep 5; done` to start a test after another one. Tests that
   run at the same time hit their time limits.
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
@@ -147,5 +153,5 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
 `build/work/phst/new`, the copy of Pheonix for `cmpc.sh`, is older than the game. It is fine for comparing compilers. To test the real game,
 give `build/work/ph/ph` the `pheonix.bin` from its `build_atari`.
 
-To go back: `build/work/backup24` has the compiler before patches 25 and 26, `build/work/backup22` has the compiler before patches 23 and 24, `build/work/backup21` has the compiler before patch 22, `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
+To go back: `build/work/backup28` has the compiler before patch 29, `build/work/backup27` has the compiler before patch 28, `build/work/backup26` has the compiler before patch 27, `build/work/backup24` has the compiler before patches 25 and 26, `build/work/backup22` has the compiler before patches 23 and 24, `build/work/backup21` has the compiler before patch 22, `build/work/backup20` has the compiler before patch 21, `build/work/backup18` has the compiler before patches 19 and 20, `backup17` has the compiler before patch 18, `backup16` the one before 17, `build/work/backup14` has the compiler before patches 15 and 16, `build/work/backup` the one before 13 and 14
 and the games built with it.
