@@ -1,0 +1,118 @@
+Addresses that are rarely needed, compared or used as a number
+
+- An address that a loop only copies in two parts is also calculated
+  there, when GCC guesses that both parts are done often: for a test of a
+  bit the guess is no more than that, and it saves a register.
+- cmp.w #4095,%a0 takes 10 cycles, cmp.l %d0,%a0 takes 6.  The pass that
+  puts constants in free registers knows it now.
+- move.l %a0,%d0 ; add.l #1000,%d0 is lea 1000(%a0),%a1 ; move.l %a1,%d0
+  when there is a free address register, 12 cycles and not 20.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -9778,6 +9778,7 @@
+   bool do_address_test (basic_block);
+   bool do_bit_test (basic_block);
+   bool do_variable (basic_block, rtx_insn *);
++  bool do_lea (basic_block, rtx_insn *);
+   bool do_loop (class loop *);
+   bool borrow (class loop *, int, bool, HARD_REG_SET &,
+ 	       const HARD_REG_SET &, unsigned *, vec<edge> &);
+@@ -9969,10 +9970,15 @@
+   int gain = mode == SImode ? 8 : 4;
+   if (mode == SImode)
+     {
+-      /* These are done in 16 bits or less.  */
++      /* These are done in 16 bits or less.  cmp.w #4095,a0 takes 10 cycles,
++	 cmp.l d0,a0 takes 6.  */
+       if (REG_P (XEXP (op, 0)) && ADDRESS_REG_P (XEXP (op, 0))
+ 	  && IN_RANGE (value, -32768, 32767))
+-	return;
++	{
++	  if (!COMPARISON_P (op))
++	    return;
++	  gain = 4;
++	}
+       if (GET_CODE (op) == AND && ((value | 0xffff) == -1
+ 				   || pow2p_hwi (~value & 0xffffffff)))
+ 	return;
+@@ -11068,6 +11074,59 @@
+   return true;
+ }
+ 
++/* move.l a0,d0 ; add.l #1000,d0 takes 20 cycles, lea 1000(a0),a1 ; move.l a1,d0
++   takes 12, when there is a free address register.  INSN is the addition.  */
++
++bool
++pass_m68k_free_regs::do_lea (basic_block bb, rtx_insn *insn)
++{
++  if (RTX_FRAME_RELATED_P (insn) || GET_CODE (PATTERN (insn)) != SET)
++    return false;
++  rtx x = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  if (!REG_P (x) || !DATA_REG_P (x) || GET_MODE (x) != SImode
++      || GET_CODE (src) != PLUS || !rtx_equal_p (XEXP (src, 0), x)
++      || !CONST_INT_P (XEXP (src, 1))
++      || !IN_RANGE (INTVAL (XEXP (src, 1)), -32768, 32767)
++      || IN_RANGE (INTVAL (XEXP (src, 1)), -8, 8))
++    return false;
++  rtx_insn *copy = prev_nonnote_nondebug_insn (insn);
++  if (!copy || !NONJUMP_INSN_P (copy) || BLOCK_FOR_INSN (copy) != bb
++      || RTX_FRAME_RELATED_P (copy) || GET_CODE (PATTERN (copy)) != SET
++      || !rtx_equal_p (SET_DEST (PATTERN (copy)), x))
++    return false;
++  rtx from = SET_SRC (PATTERN (copy));
++  if (!REG_P (from) || !ADDRESS_REG_P (from) || GET_MODE (from) != SImode)
++    return false;
++
++  auto_bitmap live;
++  bitmap_copy (live, df_get_live_out (bb));
++  df_simulate_initialize_backwards (bb, live);
++  for (rtx_insn *i = BB_END (bb); i != insn; i = PREV_INSN (i))
++    df_simulate_one_insn_backwards (bb, i, live);
++  for (unsigned r = A0_REG; r < SP_REG; r++)
++    if (m68k_usable_reg_p (r) && !REGNO_REG_SET_P (live, r))
++      {
++	rtx a = gen_rtx_REG (SImode, r);
++	validate_change (copy, &PATTERN (copy),
++			 gen_rtx_SET (a, gen_rtx_PLUS (SImode, from,
++						       XEXP (src, 1))), true);
++	validate_change (insn, &SET_SRC (PATTERN (insn)), copy_rtx (a), true);
++	if (!apply_change_group ())
++	  return false;
++	if (dump_file)
++	  fprintf (dump_file, "insn %d adds in %s\n", INSN_UID (insn),
++		   reg_names[r]);
++	for (rtx_insn *i : { copy, insn })
++	  {
++	    remove_reg_equal_equiv_notes (i);
++	    df_insn_rescan (i);
++	  }
++	df_set_regs_ever_live (r, true);
++	return true;
++      }
++  return false;
++}
++
+ /* A test of an address register is cmp.w #0,An, 10 cycles.  move.l An,Dn takes
+    4 and sets the flags too, when there is a free data register.  */
+ 
+@@ -11988,7 +12047,7 @@
+       rtx_insn *insn, *prev;
+       FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
+ 	if (NONJUMP_INSN_P (insn) && !insn->deleted ()
+-	    && do_variable (bb, insn))
++	    && (do_variable (bb, insn) || do_lea (bb, insn)))
+ 	  changed = true;
+     }
+   if (changed)
+@@ -13319,7 +13378,9 @@
+       uses.safe_push (i);
+       times += BLOCK_FOR_INSN (i)->count.to_frequency (cfun);
+     }
+-  if (uses.is_empty () || times > bb->count.to_frequency (cfun))
++  /* For a test of a bit the guess is no more than that, and it saves a
++     register too.  */
++  if (uses.is_empty () || times * 2 > bb->count.to_frequency (cfun) * 3)
+     return false;
+   for (rtx_insn *i : uses)
+     if (!same_value_p (base, insn, i))

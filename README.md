@@ -36,6 +36,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 25 | Arrays inside structs: `p->array[i]` uses the address `8(%a0,%d0.l)` instead of adding the 8 separately, which saves 8 to 12 cycles each time. A pointer is not replaced any more by up to four values that go over the stack |
 | 26 | Constants in loops: `btst` with the bit number in a register, and when no register is free, one that the loop does not use is saved before the loop and restored after it. The game logic of Pheonix is 3% faster. Bug of patch 20: `-mpcrel` made stores that do not exist |
 | 27 | A counter in memory is changed there: `subq.w #1,x` and not four instructions. Also `-(%a0)` for stores from high to low addresses, no `btst` when an `and` before it already gave the answer, and an address that a loop rarely needs is only calculated then. The game logic of Pheonix is 2% faster |
+| 28 | An address that a loop only copies in two parts is calculated there too, `cmp.w #4095,%a0` in a loop gets its constant in a free register, and `move.l %a0,%d0` with `add.l #1000,%d0` becomes a `lea`. Pheonix is 0.5% faster |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.

@@ -1,5 +1,5 @@
 # fuzzvars.py <seed>: variables changed and tested in memory, stores from high to low addresses, single bits
-# that are masked and tested, and addresses that are only rarely needed, for GEN=fuzzvars.py fuzz.sh
+# that are masked and tested, addresses that are only rarely needed, and ranges of addresses, for GEN=fuzzvars.py fuzz.sh
 import random,sys
 R=random.Random(int(sys.argv[1])); c=R.choice; r=R.randrange
 print('typedef unsigned w; typedef unsigned short h; typedef unsigned char b; typedef short sh; typedef signed char sb; typedef int i;\nstatic w H; static void __attribute__((noinline)) m(w x){H=(H^x)*16777619u;H^=H>>13;}')
@@ -28,10 +28,15 @@ def bit():
 def late():
     k=c([4,8,16]); bits=[1<<r(8) for _ in range(3)]
     return f'{{ struct s *u = P; for (int j = {r(2,9)}; j; j--, u++) {{ {c(["b","h"])} *{"" if 0 else "a"} = (void *) &u->{c(["t[0]","t[4]","z"])}; if (u->x & {bits[0]}) x += far2 ((b *) a); {c(["","x += u->y;","u->x ^= x;","u->z++;"])} if (__builtin_expect ((u->x & {bits[1]}) != 0, 0)) {{ x += far (u, x) ; }} {c(["","if (x & 64) { u++; if (!--j) break; }","if (u->y > x) x -= far2 ((b *) a);"])} }} }}'
+def span():
+    t,a=c([('b','A'),('h','B'),('w','L')]); k=r(3); lo,hi=c([(16384,4095),(16416,4095),(20000,8191),(1000,300)]); s=c([1,1,2,3])
+    if k==0: return f'{{ w q = (x & 0x7fff) + {c([0,12000,15000])}; for (int j = {r(3,40)}; j; j--, q += {c([1,1,64,500])}) {{ b *u = (b *) q; if ((w) (u - {lo}) <= {hi}) {c(["A[q & 255] ^= x","x += q","gb1++"])}; if ((w) u > {c([4095,16383,20480])}) x ^= {c(["q","3","gw0"])}; }} }}'
+    if k==1: return f'{{ {t} *u = {a} + (x & 15); {c(["","*u += 3;","u[2] = x;"])} w q = (w) u + {c([100,135,1000,-300,20000,-32768])}; __asm__ ("" : "+d" (q)); x += q - (w) {a}; {c(["","x ^= *u;","m(u[1]);"])} }}'
+    return f'{{ {t} *u = {a} + 50, *e = {a} + {c([20,33])}; do {{ *u {c(["+=","^=","="])} x; u -= {s}; }} while (u > e); x += u - {a}; }}'
 N=10
 for n in range(N):
     print(f'static w __attribute__((noinline)) t{n}(struct s *p, w x) {{')
-    for _ in range(r(1,5)): print('  '+c([change,change,change,down,bit,late])())
+    for _ in range(r(1,5)): print('  '+c([change,change,change,down,bit,late,span,span])())
     print('  return x; }')
 print('static void fill(w s) { for (int j=0;j<256;j++) { s=s*1103515245+12345; A[j]=s>>16; B[j&127]=s>>12; L[j&63]=s; ((b*)P)[j]=s>>20; }')
 print('  '+' '.join(f'{g}=(s>>{r(20)}){c(["","","&1","&3"])};' for _,g in G)+' }')
