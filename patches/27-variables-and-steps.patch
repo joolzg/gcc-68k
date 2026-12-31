@@ -1,0 +1,601 @@
+Change variables in memory, -(a0), and addresses that are rarely needed
+
+- lea x,%a0 ; move.w (%a0),%d0 ; subq.w #1,%d0 ; move.w %d0,(%a0) ; jne
+  is subq.w #1,x ; jne when the registers are not used after it, 20 cycles
+  and not 32.  x += y is move.l y,%d0 ; add.l %d0,x.
+- move.b %d1,(%a0) ; move.b %d1,-1(%a0) ; subq.l #2,%a0 uses -(%a0).
+- move.b %d1,%d2 ; and.b #1,%d2 ; btst #0,%d1 ; jeq does not need the btst.
+- An address that a loop calculates every time, but only copies in parts
+  that are rarely done, is calculated there.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -9776,6 +9776,8 @@
+   bool do_copy_back (basic_block);
+   bool do_copies (basic_block);
+   bool do_address_test (basic_block);
++  bool do_bit_test (basic_block);
++  bool do_variable (basic_block, rtx_insn *);
+   bool do_loop (class loop *);
+   bool borrow (class loop *, int, bool, HARD_REG_SET &,
+ 	       const HARD_REG_SET &, unsigned *, vec<edge> &);
+@@ -10846,6 +10848,226 @@
+   return changed;
+ }
+ 
++/* After
++
++     move.b d1,d2 ; and.b #1,d2 ; btst #0,d1 ; jeq
++
++   the flags are known from the and.  Test d2 instead.  */
++
++bool
++pass_m68k_free_regs::do_bit_test (basic_block bb)
++{
++  rtx_insn *jump = BB_END (bb);
++  if (!JUMP_P (jump) || !any_condjump_p (jump)
++      || GET_CODE (PATTERN (jump)) != SET)
++    return false;
++  rtx cond = XEXP (SET_SRC (pc_set (jump)), 0);
++  if ((GET_CODE (cond) != EQ && GET_CODE (cond) != NE)
++      || GET_CODE (XEXP (cond, 0)) != ZERO_EXTRACT
++      || XEXP (cond, 1) != const0_rtx
++      || XEXP (XEXP (cond, 0), 1) != const1_rtx
++      || !CONST_INT_P (XEXP (XEXP (cond, 0), 2)))
++    return false;
++  rtx from = XEXP (XEXP (cond, 0), 0);
++  HOST_WIDE_INT bit = 31 - INTVAL (XEXP (XEXP (cond, 0), 2));
++  if (!REG_P (from) || GET_MODE (from) != SImode || !IN_RANGE (bit, 0, 30))
++    return false;
++
++  auto dest = [] (rtx_insn *i) -> rtx
++    {
++      if (!i || !NONJUMP_INSN_P (i) || RTX_FRAME_RELATED_P (i)
++	  || GET_CODE (PATTERN (i)) != SET)
++	return NULL_RTX;
++      rtx x = SET_DEST (PATTERN (i));
++      if (GET_CODE (x) == STRICT_LOW_PART)
++	x = XEXP (x, 0);
++      return REG_P (x) && DATA_REG_P (x) ? x : NULL_RTX;
++    };
++  rtx_insn *mask = prev_nonnote_nondebug_insn (jump);
++  rtx x = dest (mask);
++  if (!x || BLOCK_FOR_INSN (mask) != bb)
++    return false;
++  rtx_insn *copy = prev_nonnote_nondebug_insn (mask);
++  rtx y = dest (copy);
++  machine_mode mode = GET_MODE (x);
++  rtx op = SET_SRC (PATTERN (mask));
++  if (!y || BLOCK_FOR_INSN (copy) != bb
++      || (mode != QImode && mode != HImode && mode != SImode)
++      || bit >= GET_MODE_BITSIZE (as_a <scalar_int_mode> (mode))
++      || REGNO (x) == REGNO (from) || REGNO (y) != REGNO (x)
++      || GET_MODE_SIZE (GET_MODE (y)) < GET_MODE_SIZE (mode)
++      || GET_CODE (op) != AND || !rtx_equal_p (XEXP (op, 0), x)
++      || !CONST_INT_P (XEXP (op, 1))
++      || (INTVAL (XEXP (op, 1)) & GET_MODE_MASK (mode))
++	 != HOST_WIDE_INT_1U << bit
++      || !REG_P (SET_SRC (PATTERN (copy)))
++      || REGNO (SET_SRC (PATTERN (copy))) != REGNO (from))
++    return false;
++
++  validate_change (jump, &XEXP (cond, 0), copy_rtx (x), true);
++  validate_change (jump, &XEXP (cond, 1), const0_rtx, true);
++  if (!apply_change_group ())
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "bit tested in insn %d, not %d\n",
++	     INSN_UID (mask), INSN_UID (jump));
++  if (rtx note = find_regno_note (jump, REG_DEAD, REGNO (from)))
++    remove_note (jump, note);
++  df_insn_rescan (jump);
++  df_set_bb_dirty (bb);
++  return true;
++}
++
++/* GCC changes a variable in a register when it also tests the value:
++
++     move.w x,d0 ; subq.w #1,d0 ; move.w d0,x ; jne
++
++   When d0 is not used after it, subq.w #1,x takes 20 cycles and not 36, or 32
++   with the address in a register.  And x += y is move.l y,d0 ; add.l d0,x
++   then.  Also when the variable is the second operand:
++
++     moveq #-9,d0 ; and.b x,d0 ; move.b d0,x ; jne
++
++   STORE is the last move.  */
++
++bool
++pass_m68k_free_regs::do_variable (basic_block bb, rtx_insn *store)
++{
++  if (flag_pic || TARGET_PCREL || RTX_FRAME_RELATED_P (store)
++      || GET_CODE (PATTERN (store)) != SET)
++    return false;
++  rtx mem = SET_DEST (PATTERN (store)), x = SET_SRC (PATTERN (store));
++  machine_mode mode = GET_MODE (mem);
++  if (!MEM_P (mem) || MEM_VOLATILE_P (mem)
++      || (!REG_P (XEXP (mem, 0)) && !CONSTANT_P (XEXP (mem, 0)))
++      || (mode != QImode && mode != HImode && mode != SImode)
++      || !REG_P (x) || !DATA_REG_P (x))
++    return false;
++  rtx a = XEXP (mem, 0);
++  const bool in_reg = REG_P (a);
++  if (in_reg
++      && (REGNO (a) == SP_REG
++	  || (frame_pointer_needed && REGNO (a) == HARD_FRAME_POINTER_REGNUM)))
++    return false;
++
++  rtx_insn *op = prev_nonnote_nondebug_insn (store);
++  if (!op || !NONJUMP_INSN_P (op) || BLOCK_FOR_INSN (op) != bb
++      || GET_CODE (PATTERN (op)) != SET
++      || !rtx_equal_p (SET_DEST (PATTERN (op)), x)
++      || !BINARY_P (SET_SRC (PATTERN (op))))
++    return false;
++  rtx src = SET_SRC (PATTERN (op));
++  const rtx_code code = GET_CODE (src);
++  const bool second = code != MINUS && MEM_P (XEXP (src, 1))
++		      && rtx_equal_p (XEXP (XEXP (src, 1), 0), a);
++  rtx_insn *load = second ? op : prev_nonnote_nondebug_insn (op);
++  if (!second
++      && (!load || !NONJUMP_INSN_P (load) || BLOCK_FOR_INSN (load) != bb
++	  || GET_CODE (PATTERN (load)) != SET
++	  || !rtx_equal_p (SET_DEST (PATTERN (load)), x)))
++    return false;
++  rtx from = second ? XEXP (src, 1) : SET_SRC (PATTERN (load));
++  if (!MEM_P (from) || GET_MODE (from) != mode || MEM_VOLATILE_P (from)
++      || !rtx_equal_p (XEXP (from, 0), a)
++      || (code != PLUS && code != MINUS && code != AND && code != IOR
++	  && code != XOR)
++      || !rtx_equal_p (XEXP (src, 0), x))
++    return false;
++  rtx value = second ? x : XEXP (src, 1);
++  if (second)
++    ;
++  else if (reg_overlap_mentioned_p (x, value)
++      || (in_reg && reg_overlap_mentioned_p (a, value))
++      || side_effects_p (value))
++    return false;
++
++  /* Where the address comes from.  */
++  rtx_insn *lea = load;
++  while (in_reg)
++    {
++      if (lea == BB_HEAD (bb))
++	return false;
++      lea = PREV_INSN (lea);
++      if (NONDEBUG_INSN_P (lea) && reg_set_p (a, lea))
++	break;
++      if (NONDEBUG_INSN_P (lea) && m68k_mentions_p (a, PATTERN (lea)))
++	return false;
++    }
++  if (in_reg
++      && (!NONJUMP_INSN_P (lea) || RTX_FRAME_RELATED_P (lea)
++	  || GET_CODE (PATTERN (lea)) != SET
++	  || !rtx_equal_p (SET_DEST (PATTERN (lea)), a)
++	  || !CONSTANT_P (SET_SRC (PATTERN (lea)))
++	  || CONST_INT_P (SET_SRC (PATTERN (lea)))))
++    return false;
++
++  /* The value can be tested by the next jump, with the flags of the change.  */
++  rtx_insn *jump = next_nonnote_nondebug_insn (store);
++  rtx cond = NULL_RTX;
++  if (jump && jump == BB_END (bb) && JUMP_P (jump) && any_condjump_p (jump)
++      && GET_CODE (PATTERN (jump)) == SET)
++    {
++      cond = XEXP (SET_SRC (pc_set (jump)), 0);
++      if ((GET_CODE (cond) != EQ && GET_CODE (cond) != NE)
++	  || !rtx_equal_p (XEXP (cond, 0), x)
++	  || XEXP (cond, 1) != const0_rtx)
++	cond = NULL_RTX;
++    }
++  auto_bitmap live;
++  bitmap_copy (live, df_get_live_out (bb));
++  df_simulate_initialize_backwards (bb, live);
++  for (rtx_insn *i = BB_END (bb); i != store; i = PREV_INSN (i))
++    if (!cond || i != jump)
++      df_simulate_one_insn_backwards (bb, i, live);
++  if (REGNO_REG_SET_P (live, REGNO (x))
++      || (in_reg && REGNO_REG_SET_P (live, REGNO (a))))
++    return false;
++
++  rtx var = (in_reg ? replace_equiv_address_nv (mem, SET_SRC (PATTERN (lea)))
++	     : mem);
++  /* moveq #5,d0 ; and.l d0,x is faster than and.l #5,x.  */
++  bool direct = (!MEM_P (value)
++		 && !(mode == SImode && CONST_INT_P (value)
++		      && IN_RANGE (INTVAL (value), -128, 127)
++		      && !((code == PLUS || code == MINUS)
++			   && IN_RANGE (abs_hwi (INTVAL (value)), 1, 8))));
++  for (;; direct = false)
++    {
++      validate_change (store, &SET_DEST (PATTERN (store)), var, true);
++      validate_change (store, &SET_SRC (PATTERN (store)),
++		       gen_rtx_fmt_ee (code, mode, copy_rtx (var),
++				       direct ? value : copy_rtx (x)), true);
++      if (!direct)
++	validate_change (op, &SET_SRC (PATTERN (op)), value, true);
++      if (cond)
++	validate_change (jump, &XEXP (cond, 0), copy_rtx (var), true);
++      if (apply_change_group ())
++	break;
++      if (!direct)
++	return false;
++    }
++  if (dump_file)
++    fprintf (dump_file, "insn %d changes a variable\n", INSN_UID (store));
++  remove_reg_equal_equiv_notes (op);
++  remove_reg_equal_equiv_notes (store);
++  if (direct || second)
++    delete_insn (op);
++  else
++    df_insn_rescan (op);
++  if (!second)
++    delete_insn (load);
++  if (in_reg)
++    delete_insn (lea);
++  df_insn_rescan (store);
++  if (cond)
++    {
++      if (rtx note = find_regno_note (jump, REG_DEAD, REGNO (x)))
++	remove_note (jump, note);
++      df_insn_rescan (jump);
++    }
++  return true;
++}
++
+ /* A test of an address register is cmp.w #0,An, 10 cycles.  move.l An,Dn takes
+    4 and sets the flags too, when there is a free data register.  */
+ 
+@@ -11759,6 +11981,19 @@
+   if (do_known ())
+     df_analyze ();
+   changed = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    {
++      if (do_bit_test (bb))
++	changed = true;
++      rtx_insn *insn, *prev;
++      FOR_BB_INSNS_REVERSE_SAFE (bb, insn, prev)
++	if (NONJUMP_INSN_P (insn) && !insn->deleted ()
++	    && do_variable (bb, insn))
++	  changed = true;
++    }
++  if (changed)
++    df_analyze ();
++  changed = false;
+   loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
+   calculate_dominance_info (CDI_DOMINATORS);
+   for (auto loop : loops_list (cfun, LI_ONLY_INNERMOST))
+@@ -12871,6 +13106,8 @@
+ 
+ private:
+   static bool join (basic_block, rtx_insn *);
++  static bool same_value_p (rtx, rtx_insn *, rtx_insn *);
++  static bool do_later (basic_block, rtx_insn *);
+ };
+ 
+ /* If INSN adds an extended number to a register that is not used after it, put
+@@ -12981,13 +13218,159 @@
+   return true;
+ }
+ 
++/* Return true if X has the same value in USE as in DEF, on every way from DEF
++   to USE.  */
++
++bool
++pass_m68k_sums::same_value_p (rtx x, rtx_insn *def, rtx_insn *use)
++{
++  basic_block from = BLOCK_FOR_INSN (def), to = BLOCK_FOR_INSN (use);
++  /* Is it set in the part of BB from FIRST on, up to and without END?  */
++  auto set_p = [x] (basic_block bb, rtx_insn *first, rtx_insn *end)
++    {
++      for (rtx_insn *i = first; i && i != end; i = NEXT_INSN (i))
++	{
++	  if (NONDEBUG_INSN_P (i) && reg_set_p (x, i))
++	    return true;
++	  if (i == BB_END (bb))
++	    break;
++	}
++      return false;
++    };
++
++  if (from == to)
++    {
++      for (rtx_insn *i = def; i != BB_END (from); )
++	if ((i = NEXT_INSN (i)) == use)
++	  return !set_p (from, NEXT_INSN (def), use);
++      return false;
++    }
++  if (set_p (from, NEXT_INSN (def), NULL)
++      || set_p (to, BB_HEAD (to), use))
++    return false;
++
++  auto_bitmap seen;
++  auto_vec<basic_block> work;
++  work.safe_push (to);
++  while (!work.is_empty ())
++    {
++      basic_block bb = work.pop ();
++      edge e;
++      edge_iterator ei;
++      FOR_EACH_EDGE (e, ei, bb->preds)
++	{
++	  if (e->src == from)
++	    continue;
++	  if (e->src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
++	      || (e->flags & EDGE_COMPLEX))
++	    return false;
++	  if (!bitmap_set_bit (seen, e->src->index))
++	    continue;
++	  if (set_p (e->src, BB_HEAD (e->src), NULL))
++	    return false;
++	  work.safe_push (e->src);
++	}
++    }
++  return true;
++}
++
++/* In a loop with
++
++     lea 64(a2),a5 ; ... jeq .L2 ; move.l a5,d0 ; jsr f
++
++   the address is mostly not needed, and takes a register that has to be saved.
++   INSN calculates such a sum.  When it is only copied, do it there.  */
++
++bool
++pass_m68k_sums::do_later (basic_block bb, rtx_insn *insn)
++{
++  rtx set = single_set (insn);
++  if (!set || GET_CODE (PATTERN (insn)) != SET
++      || GET_CODE (SET_SRC (set)) != PLUS
++      || !REG_P (SET_DEST (set)) || GET_MODE (SET_DEST (set)) != SImode
++      || !REG_P (XEXP (SET_SRC (set), 0))
++      || !CONST_INT_P (XEXP (SET_SRC (set), 1))
++      || !IN_RANGE (INTVAL (XEXP (SET_SRC (set), 1)), -128, 127))
++    return false;
++  rtx sum = SET_DEST (set), base = XEXP (SET_SRC (set), 0);
++  if (HARD_REGISTER_P (sum) || HARD_REGISTER_P (base)
++      || REGNO (sum) == REGNO (base)
++      || DF_REG_DEF_COUNT (REGNO (sum)) != 1)
++    return false;
++
++  auto_vec<rtx_insn *> uses;
++  int times = 0;
++  for (df_ref use = DF_REG_USE_CHAIN (REGNO (sum)); use;
++       use = DF_REF_NEXT_REG (use))
++    {
++      if (!DF_REF_INSN_INFO (use))
++	return false;
++      rtx_insn *i = DF_REF_INSN (use);
++      if (DEBUG_INSN_P (i))
++	continue;
++      if (!NONJUMP_INSN_P (i) || GET_CODE (PATTERN (i)) != SET
++	  || !rtx_equal_p (SET_SRC (PATTERN (i)), sum)
++	  || !REG_P (SET_DEST (PATTERN (i)))
++	  || BLOCK_FOR_INSN (i) == bb
++	  || !REGNO_REG_SET_P (df_get_live_out (BLOCK_FOR_INSN (i)),
++			       REGNO (base))
++	  || uses.length () == 4)
++	return false;
++      uses.safe_push (i);
++      times += BLOCK_FOR_INSN (i)->count.to_frequency (cfun);
++    }
++  if (uses.is_empty () || times > bb->count.to_frequency (cfun))
++    return false;
++  for (rtx_insn *i : uses)
++    if (!same_value_p (base, insn, i))
++      return false;
++
++  for (rtx_insn *i : uses)
++    validate_change (i, &SET_SRC (PATTERN (i)), copy_rtx (SET_SRC (set)),
++		     true);
++  if (!apply_change_group ())
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insn %d is done later, %u times\n",
++	     INSN_UID (insn), uses.length ());
++  for (rtx_insn *i : uses)
++    {
++      remove_reg_equal_equiv_notes (i);
++      if (rtx note = find_regno_note (i, REG_DEAD, REGNO (sum)))
++	remove_note (i, note);
++      df_insn_rescan (i);
++    }
++  df_ref next;
++  for (df_ref use = DF_REG_USE_CHAIN (REGNO (sum)); use; use = next)
++    {
++      next = DF_REF_NEXT_REG (use);
++      if (DF_REF_INSN_INFO (use) && DEBUG_BIND_INSN_P (DF_REF_INSN (use)))
++	{
++	  rtx_insn *i = DF_REF_INSN (use);
++	  INSN_VAR_LOCATION_LOC (i) = gen_rtx_UNKNOWN_VAR_LOC ();
++	  df_insn_rescan (i);
++	  next = DF_REG_USE_CHAIN (REGNO (sum));
++	}
++    }
++  delete_insn (insn);
++  return true;
++}
++
+ unsigned int
+ pass_m68k_sums::execute (function *)
+ {
+   basic_block bb;
+-  rtx_insn *insn;
++  rtx_insn *insn, *after;
++  bool changed = false;
+   df_note_add_problem ();
+   df_analyze ();
++  if (!optimize_size && !cfun->calls_setjmp && !cfun->has_nonlocal_label)
++    FOR_EACH_BB_FN (bb, cfun)
++      FOR_BB_INSNS_SAFE (bb, insn, after)
++	if (NONJUMP_INSN_P (insn) && do_later (bb, insn))
++	  changed = true;
++  if (changed)
++    df_analyze ();
+   FOR_EACH_BB_FN (bb, cfun)
+     FOR_BB_INSNS (bb, insn)
+       if (NONJUMP_INSN_P (insn))
+@@ -13494,6 +13877,16 @@
+   rtx *same;		/* The input of an operation in memory, or NULL.  */
+ };
+ 
++/* A way to step through the references.  */
++struct m68k_steps
++{
++  auto_vec<HOST_WIDE_INT> offsets;
++  auto_vec<signed char> inc;	/* 1 for (a0)+, -1 for -(a0).  */
++  HOST_WIDE_INT now;		/* The value at the end.  */
++  int cost;
++  bool any;
++};
++
+ const pass_data pass_data_m68k_autoinc =
+ {
+   RTL_PASS, "m68k_autoinc", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
+@@ -13511,73 +13904,105 @@
+ 
+ private:
+   void do_block (basic_block, unsigned);
++  static bool find_steps (auto_vec<m68k_ref> &, HOST_WIDE_INT, bool, bool,
++			  m68k_steps *);
+   void do_region (rtx, auto_vec<m68k_ref> &, auto_vec<rtx_insn *> &,
+ 		  HOST_WIDE_INT, bool);
+ };
+ 
+-/* The references in REFS are all uses of REG in a piece of code without jumps.
+-   ADDS are the additions to it, TOTAL altogether.  When DEAD, the value at the
+-   end does not matter.  */
++/* Find where (a0)+ is of use for REFS, and also -(a0) if DOWN.  TOTAL and DEAD
++   are those of do_region.  Return false if an offset is too large.  */
+ 
+-void
+-pass_m68k_autoinc::do_region (rtx reg, auto_vec<m68k_ref> &refs,
+-			      auto_vec<rtx_insn *> &adds, HOST_WIDE_INT total,
+-			      bool dead)
++bool
++pass_m68k_autoinc::find_steps (auto_vec<m68k_ref> &refs, HOST_WIDE_INT total,
++			       bool dead, bool down, m68k_steps *steps)
+ {
+-  unsigned n = refs.length ();
+-  if (n == 0 || (n < 2 && adds.is_empty ()))
+-    return;
+-
+-  /* What it costs now.  */
+-  HOST_WIDE_INT base = 0;
+-  int old_cost = adds.length () * 8, new_cost = 0;
+-  auto_vec<HOST_WIDE_INT> new_offsets;
+-  auto_vec<bool> inc;
++  const unsigned n = refs.length ();
+   HOST_WIDE_INT now = 0;
+-  bool any = false;
+-
++  steps->cost = 0;
++  steps->any = false;
+   for (unsigned i = 0; i < n; i++)
+     {
+-      rtx addr = XEXP (*refs[i].loc, 0);
+-      if (!REG_P (addr))
+-	old_cost += 4;
+-
+       HOST_WIDE_INT rel = refs[i].offset - now;
+-      bool use_inc = rel == 0 && refs[i].alone;
+-      if (use_inc)
++      int inc = rel == 0 && refs[i].alone;
++      if (inc)
+ 	{
+ 	  /* Only when it is worth something later.  */
+ 	  bool wanted = !dead && now + refs[i].size == total;
+-	  for (unsigned j = i + 1; use_inc && j < n; j++)
++	  for (unsigned j = i + 1; inc && j < n; j++)
+ 	    {
+ 	      if (refs[j].offset <= now)
+-		use_inc = false;
++		inc = 0;
+ 	      if (refs[j].offset == now + refs[i].size)
+ 		wanted = true;
+ 	    }
+-	  use_inc = use_inc && wanted;
++	  inc = inc && wanted;
+ 	}
+-      if (rel != 0)
+-	new_cost += 4;
+-      if (!IN_RANGE (rel, -32768, 32767))
+-	return;
+-      new_offsets.safe_push (rel);
+-      inc.safe_push (use_inc);
+-      if (use_inc)
+-	{
+-	  now += refs[i].size;
+-	  any = true;
++      /* The input of an operation in memory needs the address after it.  And
++	 move.l d0,-(a0) writes the low word first, a device can notice.  */
++      if (down && rel == -refs[i].size && refs[i].alone && !refs[i].same
++	  && !MEM_VOLATILE_P (*refs[i].loc))
++	{
++	  inc = -1;
++	  /* move.b d0,-(a0) takes as long as move.b d0,(a0), but a load and
++	     clr take 2 cycles more.  */
++	  rtx set = single_set (refs[i].insn);
++	  if (!set || refs[i].loc != &SET_DEST (set)
++	      || SET_SRC (set) == const0_rtx)
++	    steps->cost += 2;
+ 	}
++      else if (rel != 0)
++	steps->cost += 4;
++      if (!IN_RANGE (rel, -32768, 32767))
++	return false;
++      steps->offsets.safe_push (rel);
++      steps->inc.safe_push (inc);
++      now += inc * refs[i].size;
++      steps->any |= inc != 0;
+     }
+   if (!dead && now != total)
+-    new_cost += 8;
+-  if (!any || new_cost >= old_cost || base != 0)
++    steps->cost += 8;
++  steps->now = now;
++  return true;
++}
++
++/* The references in REFS are all uses of REG in a piece of code without jumps.
++   ADDS are the additions to it, TOTAL altogether.  When DEAD, the value at the
++   end does not matter.  */
++
++void
++pass_m68k_autoinc::do_region (rtx reg, auto_vec<m68k_ref> &refs,
++			      auto_vec<rtx_insn *> &adds, HOST_WIDE_INT total,
++			      bool dead)
++{
++  unsigned n = refs.length ();
++  if (n == 0 || (n < 2 && adds.is_empty ()))
++    return;
++
++  /* What it costs now.  */
++  int old_cost = adds.length () * 8;
++  for (m68k_ref &ref : refs)
++    if (!REG_P (XEXP (*ref.loc, 0)))
++      old_cost += 4;
++
++  /* The best way with (a0)+, and with -(a0) too.  */
++  m68k_steps up, down;
++  if (!find_steps (refs, total, dead, false, &up))
++    return;
++  find_steps (refs, total, dead, true, &down);
++  m68k_steps &best = down.any && down.cost < up.cost ? down : up;
++  if (!best.any || best.cost >= old_cost)
+     return;
++  auto_vec<HOST_WIDE_INT> &new_offsets = best.offsets;
++  auto_vec<signed char> &inc = best.inc;
++  HOST_WIDE_INT now = best.now;
++  int new_cost = best.cost;
+ 
+   for (unsigned i = 0; i < n; i++)
+     {
+       rtx mem = *refs[i].loc;
+-      rtx addr = (inc[i] ? gen_rtx_POST_INC (Pmode, reg)
++      rtx addr = (inc[i] > 0 ? gen_rtx_POST_INC (Pmode, reg)
++		  : inc[i] < 0 ? gen_rtx_PRE_DEC (Pmode, reg)
+ 		  : plus_constant (Pmode, reg, new_offsets[i]));
+       if (!inc[i] && rtx_equal_p (addr, XEXP (mem, 0)))
+ 	continue;

@@ -1,6 +1,6 @@
 # Handover, 31 December 2026
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 26. Patches 15 to 17, 22 and 23 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 27. Patches 15 to 17, 22 and 23 fix
 wrong-code bugs of GCC itself. All six games are built with the installed compiler. Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
 
@@ -16,11 +16,11 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 | CoreMark, 10 rounds | 27,439,146 | 30,996,514 | -11.5% |
 | zlib, compressing 100,000 bytes | 174,174,916 | 233,696,134 | -25.5% |
 | zlib, decompressing them | 17,783,320 | 20,644,696 | -13.9% |
-| Doom8088ST, 128 pictures | 325,843,690 | 378,854,986 | -14.0% |
+| Doom8088ST, 128 pictures | 325,833,532 | 378,854,986 | -14.0% |
 
-In the games: the C code of Galaga takes about 53,400 cycles per game step (54,282 before patch 14), Pheonix 10,246 to 10,481 (10,522 to 10,815 before patch 26).
+In the games: the C code of Galaga takes about 53,400 cycles per game step (54,282 before patch 14), Pheonix 10,067 to 10,268 (10,522 to 10,815 before patch 26, 10,246 to 10,481 before patch 27).
 
-| Game | Built with patches 01 to 26 | Tested by running |
+| Game | Built with patches 01 to 27 | Tested by running |
 |---|---|---|
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
@@ -58,7 +58,7 @@ In the games: the C code of Galaga takes about 53,400 cycles per game step (54,2
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r26a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r28a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
@@ -67,34 +67,34 @@ In the games: the C code of Galaga takes about 53,400 cycles per game step (54,2
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r25f` in it is
-the installed compiler, with patches 01 to 26, to compare with. The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r26a`:
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r27e` in it is
+the installed compiler, with patches 01 to 27, to compare with. The user wants at most 4 cores in use for tests, all of them
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r28a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r26a r25f 1300000` | **All of the checks below**, on 4 cores, results in `build/work/cr26a`. Use a new seed every time |
-| `bash build/work/chk.sh r26a r25f 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r26a -B$PWD/opt/r26a/` | Galaga in Hatari. `galdyn/r26a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r26a -B$PWD/build/work/opt/r26a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r26a` | Code of all games in `as/r26a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r25f` to see if a change affects the games |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r26a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r26a $PWD/build/work/opt/w26a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `bash build/work/fullchk.sh r28a r27e 1400000` | **All of the checks below**, on 4 cores, results in `build/work/cr28a`. Use a new seed every time |
+| `bash build/work/chk.sh r28a r27e 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r28a -B$PWD/opt/r28a/` | Galaga in Hatari. `galdyn/r28a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r28a -B$PWD/build/work/opt/r28a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r28a` | Code of all games in `as/r28a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r27e` to see if a change affects the games |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r28a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r28a $PWD/build/work/opt/w28a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r26a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r26a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r28a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpu3.sh r28a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w26a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w28a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
-Run `fuzz.sh` with all seven generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py` and `fuzzloop.py`. All of
-them have to give 0 differences. They also test `-O1`, where fewer passes run after ours: a mistake there only showed at that level.
+Run `fuzz.sh` with all eight generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py` and `fuzzvars.py`.
+All of them have to give 0 differences. They also test `-O1`, where fewer passes run after ours: a mistake there only showed at that level.
 
 ## What went wrong before
 
@@ -102,7 +102,7 @@ them have to give 0 differences. They also test `-O1`, where fewer passes run af
   run at the same time hit their time limits.
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
   add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py`,
-  `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py` and `fuzzbits.py`. The original GCC has to agree with itself on every new generator first.
+  `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py` and `fuzzvars.py`. The original GCC has to agree with itself on every new generator first.
 - **Look at GCC's list of open m68k bugs** now and then. Patches 15 to 17 come from there. None of our tests had found these
   bugs, and our optimizations made one of them more frequent. On 30 December 2026 the list had 70 bugs for
   m68k. For patch 22 the wrong-code bugs of all CPUs were read too, as far as they are in GCC 16. PR 129742 (an argument below the stack

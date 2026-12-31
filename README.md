@@ -35,6 +35,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 24 | `float` and `double` on the 68000 and 68010: multiplication takes less than half the time, the others 30 to 40% less. The routines come from the clang-68k project |
 | 25 | Arrays inside structs: `p->array[i]` uses the address `8(%a0,%d0.l)` instead of adding the 8 separately, which saves 8 to 12 cycles each time. A pointer is not replaced any more by up to four values that go over the stack |
 | 26 | Constants in loops: `btst` with the bit number in a register, and when no register is free, one that the loop does not use is saved before the loop and restored after it. The game logic of Pheonix is 3% faster. Bug of patch 20: `-mpcrel` made stores that do not exist |
+| 27 | A counter in memory is changed there: `subq.w #1,x` and not four instructions. Also `-(%a0)` for stores from high to low addresses, no `btst` when an `and` before it already gave the answer, and an address that a loop rarely needs is only calculated then. The game logic of Pheonix is 2% faster |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
@@ -69,7 +70,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
-| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests, with `GEN=fuzzvars.py` variables that are changed in memory and stores from high to low addresses |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `restored.py files.s` | Every function gives the registers of the caller back with the right values, on every path to `rts` |
