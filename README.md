@@ -38,6 +38,7 @@ It downloads the sources, checks them and applies `patches/`:
 | 27 | A counter in memory is changed there: `subq.w #1,x` and not four instructions. Also `-(%a0)` for stores from high to low addresses, no `btst` when an `and` before it already gave the answer, and an address that a loop rarely needs is only calculated then. The game logic of Pheonix is 2% faster |
 | 28 | An address that a loop only copies in two parts is calculated there too, `cmp.w #4095,%a0` in a loop gets its constant in a free register, and `move.l %a0,%d0` with `add.l #1000,%d0` becomes a `lea`. Pheonix is 0.5% faster |
 | 29 | GCC did not know how long an instruction is, so its limits for copied code did nothing. Now the games are 4 to 7% smaller and as fast as before. Better code with `-Os` |
+| 30 | The variable that is used most and has no register is now at `(%sp)`, the cheapest place on the stack, where GCC had the saved registers. Values are no longer calculated before a branch when that only costs registers, or splits `addq.l #1,8(%a1)`. CoreMark is 1.7% faster, the sound of BattleZone 1.8%, zlib and Doom 0.4% |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.

@@ -1,0 +1,468 @@
+Fewer registers in use, and the cheapest place on the stack for variables.
+
+(%sp) takes 4 cycles and 2 bytes less than 4(%sp).  GCC puts the variable
+that is used most next to the stack pointer, but the registers of the caller
+were saved below the variables, so (%sp) was never one of them.  Save them
+above the variables now, if there is no frame pointer.  Reload itself can
+spill more, after IRA has chosen the order: exchange the last slot with the
+most used one of the same size.  A byte gets an even address.
+
+Code hoisting makes code shorter, not faster, and needs registers:
+- not for a load that is changed and stored again, like *p += 1 in both
+  branches, as that is one instruction
+- for speed, not when a branch only needs the value later on
+
+A conversion to a narrower type needs no instruction, so do not move it
+from two branches to behind them: the values became wider for nothing.
+
+CoreMark is 1.7% faster, the sound of BattleZone 1.8%, zlib and Doom 0.4%.
+
+--- a/gcc/reload1.cc
++++ b/gcc/reload1.cc
+@@ -732,6 +732,113 @@
+   return false;
+ }
+ 
++/* A stack slot of one or more pseudos.  */
++struct spill_slot
++{
++  HOST_WIDE_INT start, end;
++  int freq;
++};
++
++/* Set *START and *END to the part of the frame that pseudo REGNO uses, relative
++   to the frame pointer.  Return false if its memory is not a spill slot.  */
++
++static bool
++spill_slot_of (int regno, HOST_WIDE_INT *start, HOST_WIDE_INT *end)
++{
++  rtx mem = reg_equiv_memory_loc (regno);
++  if (!mem || !MEM_P (mem) || MEM_EXPR (mem) != get_spill_slot_decl (false))
++    return false;
++  rtx addr = XEXP (mem, 0);
++  if (GET_CODE (addr) != PLUS || XEXP (addr, 0) != frame_pointer_rtx
++      || !CONST_INT_P (XEXP (addr, 1)))
++    return false;
++  machine_mode mode = PSEUDO_REGNO_MODE (regno);
++  machine_mode wide = wider_subreg_mode (mode, reg_max_ref_mode[regno]);
++  HOST_WIDE_INT size, total;
++  if (!GET_MODE_SIZE (mode).is_constant (&size)
++      || !GET_MODE_SIZE (wide).is_constant (&total))
++    return false;
++  *start = INTVAL (XEXP (addr, 1));
++  *end = *start + size;
++  if (BYTES_BIG_ENDIAN)
++    *start -= total - size;
++  else
++    *end += total - size;
++  return true;
++}
++
++/* The slot next to the stack pointer can have a shorter address than the others.
++   IRA has put the pseudo there that is used most, but the pseudos that reload
++   spilled itself came after it.  Exchange the last slot with the one of the
++   same size that is used most.  */
++
++static void
++sort_spill_slots (void)
++{
++  auto_vec<spill_slot> slots;
++  HOST_WIDE_INT start, end;
++  int i;
++  unsigned j;
++
++  for (i = FIRST_PSEUDO_REGISTER; i < max_regno; i++)
++    {
++      if (!reg_equiv_memory_loc (i))
++	continue;
++      if (!spill_slot_of (i, &start, &end))
++	continue;
++      spill_slot slot = { start, end, reg_renumber[i] < 0 ? REG_FREQ (i) : 0 };
++      /* Join it with all slots that it overlaps.  */
++      for (j = 0; j < slots.length ();)
++	if (slots[j].start < slot.end && slot.start < slots[j].end)
++	  {
++	    slot.start = MIN (slot.start, slots[j].start);
++	    slot.end = MAX (slot.end, slots[j].end);
++	    slot.freq += slots[j].freq;
++	    slots.unordered_remove (j);
++	    j = 0;
++	  }
++	else
++	  j++;
++      slots.safe_push (slot);
++    }
++  if (slots.length () < 2)
++    return;
++
++  spill_slot low = slots[0], best;
++  for (const spill_slot &slot : slots)
++    if (slot.start < low.start)
++      low = slot;
++  best = low;
++  for (const spill_slot &slot : slots)
++    if (slot.end - slot.start == low.end - low.start
++	&& (slot.start - low.start) % (STACK_BOUNDARY / BITS_PER_UNIT) == 0
++	&& slot.freq > best.freq)
++      best = slot;
++  if (best.start == low.start)
++    return;
++
++  set_initial_elim_offsets ();
++  for (i = FIRST_PSEUDO_REGISTER; i < max_regno; i++)
++    if (reg_equiv_memory_loc (i) && spill_slot_of (i, &start, &end))
++      {
++	HOST_WIDE_INT move;
++	if (start >= low.start && end <= low.end)
++	  move = best.start - low.start;
++	else if (start >= best.start && end <= best.end)
++	  move = low.start - best.start;
++	else
++	  continue;
++	rtx mem = reg_equiv_memory_loc (i);
++	mem = adjust_address_nv (mem, GET_MODE (mem), move);
++	reg_equiv_memory_loc (i) = mem;
++	if (reg_renumber[i] < 0 && reg_equiv_mem (i))
++	  reg_equiv_mem (i) = eliminate_regs (mem, VOIDmode, NULL_RTX);
++	else if (reg_renumber[i] < 0 && reg_equiv_address (i))
++	  reg_equiv_address (i)
++	    = XEXP (eliminate_regs (mem, VOIDmode, NULL_RTX), 0);
++      }
++}
++
+ /* Main entry point for the reload pass.
+ 
+    FIRST is the first insn of the function being compiled.
+@@ -1032,6 +1139,9 @@
+       obstack_free (&reload_obstack, reload_firstobj);
+     }
+ 
++  if (!failure && !frame_pointer_needed && FRAME_GROWS_DOWNWARD)
++    sort_spill_slots ();
++
+   /* If global-alloc was run, notify it of any register eliminations we have
+      done.  */
+   if (global)
+--- a/gcc/tree-ssa-phiopt.cc
++++ b/gcc/tree-ssa-phiopt.cc
+@@ -369,6 +369,18 @@
+   tree new_arg0 = arg0_op.ops[0];
+   tree new_arg1;
+ 
++#ifdef KEEP_NARROW_PHIS
++  /* A conversion to a type that is not wider needs no instruction.  Behind the
++     condition it makes the values of both branches wider for nothing.  */
++  if (optimize_bb_for_speed_p (merge)
++      && gimple_assign_cast_p (arg0_def_stmt)
++      && INTEGRAL_TYPE_P (TREE_TYPE (arg0))
++      && INTEGRAL_TYPE_P (TREE_TYPE (new_arg0))
++      && (TYPE_PRECISION (TREE_TYPE (arg0))
++	  <= TYPE_PRECISION (TREE_TYPE (new_arg0))))
++    return false;
++#endif
++
+   /* If arg0 have > 1 use, then this transformation actually increases
+      the number of expressions evaluated at runtime.  */
+   if (!has_single_use (arg0))
+--- a/gcc/tree-ssa-pre.cc
++++ b/gcc/tree-ssa-pre.cc
+@@ -3852,6 +3852,87 @@
+   return new_stuff;
+ }
+ 
++#ifdef LIMIT_CODE_HOISTING
++/* Return true if every load of the value VALUE_ID below BLOCK is only used
++   for a change of the same memory, like *p = *p + 1.  The target has a single
++   instruction for that, which is lost if the load is moved into BLOCK.  */
++
++static bool
++load_for_memory_change_p (basic_block block, unsigned int value_id)
++{
++  bitmap set = value_expressions[value_id];
++  bool found = false;
++  unsigned int i;
++  bitmap_iterator bi;
++
++  if (!set)
++    return false;
++  EXECUTE_IF_SET_IN_BITMAP (set, 0, i, bi)
++    {
++      pre_expr e = expression_for_id (i);
++      if (e->kind != NAME)
++	continue;
++      tree name = PRE_EXPR_NAME (e);
++      if (SSA_NAME_IN_FREE_LIST (name) || SSA_NAME_IS_DEFAULT_DEF (name))
++	continue;
++      gimple *def = SSA_NAME_DEF_STMT (name), *change, *store;
++      use_operand_p use;
++      if (!gimple_bb (def)
++	  || gimple_bb (def) == block
++	  || !dominated_by_p (CDI_DOMINATORS, gimple_bb (def), block))
++	continue;
++      if (!gimple_assign_load_p (def)
++	  || !single_imm_use (name, &use, &change)
++	  || !is_gimple_assign (change)
++	  || gimple_bb (change) != gimple_bb (def))
++	return false;
++      switch (gimple_assign_rhs_code (change))
++	{
++	case PLUS_EXPR:
++	case MINUS_EXPR:
++	case POINTER_PLUS_EXPR:
++	case BIT_AND_EXPR:
++	case BIT_IOR_EXPR:
++	case BIT_XOR_EXPR:
++	  break;
++	default:
++	  return false;
++	}
++      if (!single_imm_use (gimple_assign_lhs (change), &use, &store)
++	  || !gimple_assign_single_p (store)
++	  || !gimple_store_p (store)
++	  || !operand_equal_p (gimple_assign_lhs (store),
++			       gimple_assign_rhs1 (def), 0))
++	return false;
++      found = true;
++    }
++  return found;
++}
++
++/* Return true if the value VALUE_ID should not be moved into BLOCK.
++   Hoisting makes code shorter, not faster, and with few registers it can make
++   it slower.  */
++
++static bool
++bad_to_hoist_p (basic_block block, pre_expr expr, unsigned int value_id)
++{
++  if (expr->kind == REFERENCE && load_for_memory_change_p (block, value_id))
++    return true;
++
++  /* If a successor only needs the value later on, the register is in use all
++     the way to there.  */
++  if (optimize_bb_for_speed_p (block))
++    {
++      edge e;
++      edge_iterator ei;
++      FOR_EACH_EDGE (e, ei, block->succs)
++	if (!bitmap_set_contains_value (AVAIL_OUT (e->dest), value_id))
++	  return true;
++    }
++  return false;
++}
++#endif
++
+ /* Insert expressions in BLOCK to compute hoistable values up.
+    Return TRUE if something was inserted, otherwise return FALSE.
+    The caller has to make sure that BLOCK has at least two successors.  */
+@@ -3998,6 +4079,11 @@
+       if (!valid_in_sets (&hoistable_set, AVAIL_OUT (block), expr))
+ 	continue;
+ 
++#ifdef LIMIT_CODE_HOISTING
++      if (bad_to_hoist_p (block, expr, value_id))
++	continue;
++#endif
++
+       /* OK, we should hoist this value.  Perform the transformation.  */
+       pre_stats.hoist_insert++;
+       if (dump_file && (dump_flags & TDF_DETAILS))
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -128,6 +128,13 @@
+   /* Bytes for the control registers of the FPU, in an interrupt handler.  */
+   int fpu_control;
+ 
++  /* True if the registers are saved above the local variables, so that one of
++     the variables is at (%sp).  */
++  bool saved_first;
++
++  /* Bytes between the saved registers and the variables, if saved_first.  */
++  int padding;
++
+   /* Offsets relative to ARG_POINTER.  */
+   HOST_WIDE_INT frame_pointer_offset;
+   HOST_WIDE_INT stack_pointer_offset;
+@@ -1010,6 +1017,21 @@
+   current_frame.fpu_no = saved;
+   current_frame.fpu_mask = mask;
+ 
++  /* GCC puts the variable that is used most next to the stack pointer.  (%sp)
++     takes 4 cycles and 2 bytes less than 4(%sp), so the saved registers should
++     not be there.  ColdFire's movem has no -(%sp), and __builtin_eh_return
++     writes to the saved registers.  */
++  current_frame.saved_first = (!frame_pointer_needed
++			       && !TARGET_COLDFIRE
++			       && !crtl->calls_eh_return
++			       && !crtl->limit_stack
++			       && !current_frame.fpu_no
++			       && current_frame.reg_no
++			       && current_frame.size);
++  current_frame.padding = (current_frame.saved_first
++			   ? current_frame.size - ((get_frame_size () + 1) & -2)
++			   : 0);
++
+   /* Remember what function this frame refers to.  */
+   current_frame.funcdef_no = current_function_funcdef_no;
+ }
+@@ -1030,18 +1052,21 @@
+      as defined by FIRST_PARM_OFFSET.  This makes it coincident with the
+      frame pointer in most frames.  */
+   argptr_offset = frame_pointer_needed ? 0 : UNITS_PER_WORD;
+-  if (from == ARG_POINTER_REGNUM && to == FRAME_POINTER_REGNUM)
+-    return argptr_offset;
+-
+   m68k_compute_frame_layout ();
+ 
++  /* From the frame pointer to the return address.  */
++  const int above = (current_frame.saved_first
++		     ? current_frame.offset + current_frame.padding : 0);
++  if (from == ARG_POINTER_REGNUM && to == FRAME_POINTER_REGNUM)
++    return argptr_offset + above;
++
+   gcc_assert (to == STACK_POINTER_REGNUM);
+   switch (from)
+     {
+     case ARG_POINTER_REGNUM:
+       return current_frame.offset + current_frame.size - argptr_offset;
+     case FRAME_POINTER_REGNUM:
+-      return current_frame.offset + current_frame.size;
++      return current_frame.offset + current_frame.size - above;
+     default:
+       gcc_unreachable ();
+     }
+@@ -1270,7 +1295,7 @@
+ 	 before the stack adjustment.  */
+       emit_insn (gen_stack_tie (stack_pointer_rtx, frame_pointer_rtx));
+     }
+-  else if (fsize_with_regs != 0)
++  else if (fsize_with_regs != 0 && !current_frame.saved_first)
+     m68k_set_frame_related
+       (emit_insn (gen_addsi3 (stack_pointer_rtx,
+ 			      stack_pointer_rtx,
+@@ -1362,6 +1387,12 @@
+ 			    current_frame.reg_mask, true, true));
+     }
+ 
++  if (current_frame.saved_first)
++    m68k_set_frame_related
++      (emit_insn (gen_addsi3 (stack_pointer_rtx,
++			      stack_pointer_rtx,
++			      GEN_INT (-fsize_with_regs))));
++
+   if (!TARGET_SEP_DATA
+       && crtl->uses_pic_offset_table)
+     emit_insn (gen_load_got (pic_offset_table_rtx));
+@@ -1493,6 +1524,15 @@
+ 	emit_label (label);
+     }
+ 
++  if (current_frame.saved_first)
++    {
++      /* Nothing may use the variables after this.  */
++      emit_insn (gen_blockage ());
++      emit_insn (gen_addsi3 (stack_pointer_rtx, stack_pointer_rtx,
++			     GEN_INT (fsize_with_regs)));
++      fsize_with_regs = 0;
++    }
++
+   if (current_frame.reg_no < MIN_MOVEM_REGS)
+     {
+       /* Restore each register separately in the same order moveml does.  */
+@@ -13555,6 +13595,7 @@
+     { return (regno < SP_REG && !call_used_regs[regno] && !fixed_regs[regno]
+ 	      && !global_regs[regno]); }
+   bool needs_save_p (const_rtx);
++  static bool stack_place_p (const_rtx, HOST_WIDE_INT *);
+   static bool mentions_p (const_rtx, const_rtx);
+   bool leaves_p (basic_block);
+   void use_source (basic_block, rtx);
+@@ -13576,6 +13617,24 @@
+   return false;
+ }
+ 
++/* Return true if X is memory at a fixed offset from the stack pointer, and set
++   *AT to the offset.  */
++
++bool
++pass_m68k_early_exit::stack_place_p (const_rtx x, HOST_WIDE_INT *at)
++{
++  if (!MEM_P (x))
++    return false;
++  x = XEXP (x, 0);
++  *at = 0;
++  if (GET_CODE (x) == PLUS && CONST_INT_P (XEXP (x, 1)))
++    {
++      *at = INTVAL (XEXP (x, 1));
++      x = XEXP (x, 0);
++    }
++  return x == stack_pointer_rtx;
++}
++
+ /* Return true if PATTERN reads or changes X, a register or a place on the
+    stack.  reg_overlap_mentioned_p does not count a register that is only
+    set.  */
+@@ -13585,13 +13644,11 @@
+ {
+   if (REG_P (x))
+     return m68k_mentions_p (x, pattern);
+-  const HOST_WIDE_INT at = INTVAL (XEXP (XEXP (x, 0), 1));
++  HOST_WIDE_INT at = 0, other;
++  stack_place_p (x, &at);
+   subrtx_iterator::array_type array;
+   FOR_EACH_SUBRTX (iter, array, pattern, NONCONST)
+-    if (MEM_P (*iter) && GET_CODE (XEXP (*iter, 0)) == PLUS
+-	&& XEXP (XEXP (*iter, 0), 0) == stack_pointer_rtx
+-	&& CONST_INT_P (XEXP (XEXP (*iter, 0), 1))
+-	&& IN_RANGE (INTVAL (XEXP (XEXP (*iter, 0), 1)), at - 3, at + 3))
++    if (stack_place_p (*iter, &other) && IN_RANGE (other, at - 3, at + 3))
+       return true;
+   return false;
+ }
+@@ -13919,16 +13976,14 @@
+ 	FOR_EACH_SUBRTX (iter, array, PATTERN (insn), NONCONST)
+ 	  {
+ 	    const_rtx x = *iter;
+-	    if (MEM_P (x) && needs_save_p (XEXP (x, 0))
+-		&& GET_CODE (XEXP (x, 0)) == PLUS
+-		&& XEXP (XEXP (x, 0), 0) == stack_pointer_rtx
+-		&& CONST_INT_P (XEXP (XEXP (x, 0), 1)))
++	    HOST_WIDE_INT at;
++	    if (stack_place_p (x, &at))
+ 	      {
+ 		/* A part of the frame, not an argument.  */
+-		const HOST_WIDE_INT at = INTVAL (XEXP (XEXP (x, 0), 1));
++		const HOST_WIDE_INT start = (current_frame.saved_first
++					     ? 0 : current_frame.offset);
+ 		if (GET_MODE (x) != SImode || MEM_VOLATILE_P (x)
+-		    || at < current_frame.offset
+-		    || at + 4 > current_frame.offset + current_frame.size)
++		    || at < start || at + 4 > start + current_frame.size)
+ 		  return 0;
+ 		iter.skip_subrtxes ();
+ 	      }
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -320,6 +320,11 @@
+    the variables that are defined in the same file.  */
+ #define DATA_ALIGNMENT(TYPE, ALIGN) m68k_data_alignment (TYPE, ALIGN)
+ #define LOCAL_ALIGNMENT(TYPE, ALIGN) m68k_data_alignment (TYPE, ALIGN)
++
++/* A byte that did not get a register can only be at (%sp), which is the
++   cheapest place, if it has an even address.  */
++#define STACK_SLOT_ALIGNMENT(TYPE, MODE, ALIGN)				\
++  MAX ((TYPE) ? LOCAL_ALIGNMENT (TYPE, ALIGN) : (unsigned int) (ALIGN), 16U)
+ #define M68K_HONOR_TARGET_STRICT_ALIGNMENT 1
+ 
+ #define DWARF_CIE_DATA_ALIGNMENT -2
+@@ -971,3 +976,11 @@
+ 
+ /* There is no length attribute.  */
+ #define INSN_LENGTH_ESTIMATE(INSN) m68k_insn_length (INSN)
++
++/* Code hoisting may not take a load out of an instruction that changes memory,
++   and for speed it may not keep a register in use for long.  */
++#define LIMIT_CODE_HOISTING 1
++
++/* The low part of a data register can be used as it is, and calculations with it
++   are faster than with the whole register.  */
++#define KEEP_NARROW_PHIS 1
