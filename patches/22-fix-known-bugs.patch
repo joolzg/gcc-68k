@@ -1,0 +1,4082 @@
+Fix bugs from GCC's list that can give wrong programs, for all 680x0 and ColdFire CPUs, and bugs that we found ourselves.
+
+Not only for m68k, with the fixes of GCC 16.3 and 17 or the same idea. PR:
+127113 127852 128885 128738 125683 127903 129845 127917 126462 126455 126458 127357 127785 127345 128798
+127046 126549 126534 127023 127968 128213 129296 128887 129342 126565 127645 127133 127134 127183 129718
+129733 128944 129123 129294 128074 129812 128884 128943 127926 126564 126658 126760 127588 127967 128518
+128106 128910 128997 128147 128424 128580 128588 128269 128641 128919 126747 128605 129537 127925 126531
+128687
+Own fixes, GCC has none: PR 129851, 129298.
+
+m68k: PR 126121 (bset, bclr), 127841, 130073, 99144, 123213 (interrupt handlers save the state of the FPU), 88160, 127867, 92395.
+Scratch registers that overlap an address. Nested functions no longer call Linux on a 68000 or 68010.
+libgcc: exact long double (PR 128893), and mistakes of float and double.
+BUGS.md has the bugs without a PR, and those that are left.
+
+--- a/gcc/builtins.cc
++++ b/gcc/builtins.cc
+@@ -9553,13 +9553,14 @@
+   return fold_build1_loc (loc, ABS_EXPR, type, arg);
+ }
+ 
+-/* Fold a call to builtin carg(a+bi) -> atan2(b,a).  */
++/* Fold a call to builtin carg(a+bi) -> atan2(b,a) iff we don't need errno.  */
+ 
+ static tree
+ fold_builtin_carg (location_t loc, tree arg, tree type)
+ {
+   if (validate_arg (arg, COMPLEX_TYPE)
+-      && SCALAR_FLOAT_TYPE_P (TREE_TYPE (TREE_TYPE (arg))))
++      && SCALAR_FLOAT_TYPE_P (TREE_TYPE (TREE_TYPE (arg)))
++      && !flag_errno_math)
+     {
+       tree atan2_fn = mathfn_built_in (type, BUILT_IN_ATAN2);
+ 
+--- a/gcc/c/c-decl.cc
++++ b/gcc/c/c-decl.cc
+@@ -3136,6 +3136,9 @@
+ 	    DECL_ABSTRACT_ORIGIN (newdecl)
+ 	      = DECL_ABSTRACT_ORIGIN (olddecl);
+ 	}
++
++      /* If a new declaration requires a static chain, the old one must too. */
++      gcc_assert (!DECL_STATIC_CHAIN (newdecl) || DECL_STATIC_CHAIN (olddecl));
+     }
+ 
+   /* Merge the USED information.  */
+@@ -5807,6 +5810,13 @@
+   if (expr && !current_scope->parm_flag)
+     add_stmt (fold_convert (void_type_node, expr));
+ 
++  /* Mark a forward declaration of a nested function as requiring
++     a static chain (see start_function).  */
++  if (TREE_CODE (decl) == FUNCTION_DECL
++      && declspecs->storage_class == csc_auto
++      && current_function_decl != NULL_TREE)
++    DECL_STATIC_CHAIN (decl) = 1;
++
+   if (TREE_CODE (decl) != FUNCTION_DECL && MAIN_NAME_P (DECL_NAME (decl))
+       && TREE_PUBLIC (decl))
+     warning (OPT_Wmain, "%q+D is usually a function", decl);
+@@ -10791,6 +10801,12 @@
+   if (expr && !current_scope->parm_flag)
+     add_stmt (fold_convert (void_type_node, expr));
+ 
++  /* Mark nested functions as needing a static chain initially.
++     The flag is cleared at the end of the function if no static
++     chain is needed.  */
++  if (current_function_decl != NULL_TREE)
++    DECL_STATIC_CHAIN (decl1) = 1;
++
+   loc = DECL_SOURCE_LOCATION (decl1);
+ 
+   /* A nested function is not global.  */
+@@ -11562,6 +11578,10 @@
+   if (c_dialect_objc ())
+     objc_finish_function ();
+ 
++  /* Clear the static chain for nested functions that do not need one.  */
++  if (!C_FUNC_NONLOCAL_CONTEXT (fndecl))
++    DECL_STATIC_CHAIN (fndecl) = 0;
++
+   if (DECL_INITIAL (fndecl) && DECL_INITIAL (fndecl) != error_mark_node)
+     BLOCK_SUPERCONTEXT (DECL_INITIAL (fndecl)) = fndecl;
+ 
+--- a/gcc/c/c-parser.cc
++++ b/gcc/c/c-parser.cc
+@@ -3356,11 +3356,6 @@
+       if (nested && specs->declspec_il == cdil_none)
+ 	{
+ 	  tree decl = current_function_decl;
+-	  /* Mark nested functions as needing static-chain initially.
+-	     lower_nested_functions will recompute it but the
+-	     DECL_STATIC_CHAIN flag is also used before that happens,
+-	     by initializer_constant_valid_p.  See gcc.dg/nested-fn-2.c.  */
+-	  DECL_STATIC_CHAIN (decl) = 1;
+ 	  add_stmt (fnbody);
+ 	  finish_function (endloc);
+ 	  c_pop_function_context ();
+--- a/gcc/c/c-typeck.cc
++++ b/gcc/c/c-typeck.cc
+@@ -2380,10 +2380,10 @@
+ 
+   tree exp2 = build_unary_op (loc, ADDR_EXPR, exp, false);
+ 
+-  /* If the function is defined and known to not require a non-local
++  /* If the function is known to not require a non-local
+      context, make sure no trampoline is generated.  */
+   if (TREE_CODE (exp) == FUNCTION_DECL
+-      && DECL_INITIAL (exp) && !C_FUNC_NONLOCAL_CONTEXT (exp))
++      && !DECL_STATIC_CHAIN (exp))
+    TREE_NO_TRAMPOLINE (exp2) = 1;
+ 
+   return exp2;
+@@ -3805,9 +3805,13 @@
+     DECL_NONLOCAL (ref) = 1;
+ 
+   /* Nothing to do anymore.  */
+-  if (!nonloc_p || C_FUNC_NONLOCAL_CONTEXT (current_function_decl))
++  if (!nonloc_p)
+     return;
+ 
++  /* Even when this function is already marked as requiring a non-local
++     context we need to do the check because we may need to mark more
++     parents.  */
++
+   /* Filter out the cases where referencing a non-local variable does not
+      require a non-local context passed via the static chain.  */
+   if (!c_type_variably_modified_p (TREE_TYPE (ref)))
+@@ -3815,7 +3819,7 @@
+       {
+       case FUNCTION_DECL:
+ 	/* Use of another local function that requires no context is ok.  */
+-	if (!C_FUNC_NONLOCAL_CONTEXT (ref) && DECL_INITIAL (ref))
++	if (!DECL_STATIC_CHAIN (ref) || ref == current_function_decl)
+ 	  return;
+ 	break;
+       case VAR_DECL:
+--- a/gcc/config/m68k/linux.h
++++ b/gcc/config/m68k/linux.h
+@@ -189,11 +189,16 @@
+ /* Finalize the trampoline by flushing the insn cache.  */
+ 
+ #undef FINALIZE_TRAMPOLINE
++/* The 68000 and the 68010 have no cache.  Without Linux, as on an Atari ST,
++   there is also nobody who handles the system call.  */
+ #define FINALIZE_TRAMPOLINE(TRAMP)					\
+-  maybe_emit_call_builtin___clear_cache ((TRAMP),			\
+-					 plus_constant (Pmode,		\
+-							(TRAMP),	\
+-							TRAMPOLINE_SIZE))
++  do {									\
++    if (TARGET_68020 || TARGET_COLDFIRE)				\
++      maybe_emit_call_builtin___clear_cache ((TRAMP),			\
++					     plus_constant (Pmode,	\
++							    (TRAMP),	\
++							    TRAMPOLINE_SIZE)); \
++  } while (0)
+ 
+ /* Clear the instruction cache from `beg' to `end'.  This makes an
+    inline system call to SYS_cacheflush.  The arguments are as
+@@ -228,10 +233,10 @@
+ #define DEBUGGER_REGNO(REGNO) (REGNO)
+ 
+ #undef  SIZE_TYPE
+-#define SIZE_TYPE "unsigned int"
++#define SIZE_TYPE (TARGET_SHORT ? "long unsigned int" : "unsigned int")
+ 
+ #undef  PTRDIFF_TYPE
+-#define PTRDIFF_TYPE "int"
++#define PTRDIFF_TYPE (TARGET_SHORT ? "long int" : "int")
+ 
+ #undef  WCHAR_TYPE
+ #define WCHAR_TYPE "long int"
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -121,6 +121,9 @@
+   int fpu_no;
+   unsigned int fpu_mask;
+ 
++  /* Bytes for the control registers of the FPU, in an interrupt handler.  */
++  int fpu_control;
++
+   /* Offsets relative to ARG_POINTER.  */
+   HOST_WIDE_INT frame_pointer_offset;
+   HOST_WIDE_INT stack_pointer_offset;
+@@ -558,6 +561,9 @@
+ /* Which microarchitecture to tune for.  */
+ enum uarch_type m68k_tune;
+ 
++/* The microarchitecture of the CPU that the code must run on.  */
++enum uarch_type m68k_cpu_uarch;
++
+ /* Which FPU to use.  */
+ enum fpu_type m68k_fpu;
+ 
+@@ -655,6 +661,7 @@
+ 
+   /* Set the directly-usable versions of the -mcpu and -mtune settings.  */
+   m68k_cpu = entry->device;
++  m68k_cpu_uarch = entry->microarch;
+   if (m68k_tune_entry)
+     {
+       m68k_tune = m68k_tune_entry->microarch;
+@@ -785,6 +792,12 @@
+     SET_OPTION_IF_UNSET (&global_options, &global_options_set,
+ 			 flag_tree_slp_vectorize, 0);
+ 
++  /* With 16 bit integers this pass can move the stack pointer by 2 before the
++     registers are saved, which the unwind information cannot say:
++     PR 88160.  */
++  if (TARGET_COLDFIRE && TARGET_SHORT)
++    flag_combine_stack_adjustments = 0;
++
+   SUBTARGET_OVERRIDE_OPTIONS;
+ 
+   /* Setup scheduling options.  */
+@@ -945,6 +958,7 @@
+   current_frame.reg_mask = mask;
+ 
+   current_frame.foffset = 0;
++  current_frame.fpu_control = 0;
+   mask = saved = 0;
+   if (TARGET_HARD_FLOAT)
+     {
+@@ -957,6 +971,11 @@
+ 	      saved++;
+ 	    }
+       current_frame.foffset = saved * TARGET_FP_REG_SIZE;
++      /* A handler that computes changes the condition codes too, between the
++	 compare and the branch of someone else: PR 123213.  */
++      if (saved && interrupt_handler)
++	current_frame.fpu_control = TARGET_COLDFIRE ? 16 : 12;
++      current_frame.foffset += current_frame.fpu_control;
+       current_frame.offset += current_frame.foffset;
+     }
+   current_frame.fpu_no = saved;
+@@ -1135,6 +1154,21 @@
+ 
+ /* Emit RTL for the "prologue" define_expand.  */
+ 
++/* Save the control registers of a ColdFire FPU at BASE + OFFSET, or restore
++   them.  */
++
++static void
++m68k_cf_fpcontrol (rtx base, HOST_WIDE_INT offset, bool store_p)
++{
++  for (int i = 0; i < 3; i++)
++    {
++      rtx mem = gen_frame_mem (SImode, plus_constant (Pmode, base,
++						      offset + 4 * i));
++      emit_insn (store_p ? gen_fpcontrol_save_cf (mem, GEN_INT (i))
++		 : gen_fpcontrol_restore_cf (mem, GEN_INT (i)));
++    }
++}
++
+ void
+ m68k_expand_prologue (void)
+ {
+@@ -1173,7 +1207,8 @@
+       if (current_frame.reg_no >= MIN_MOVEM_REGS)
+ 	fsize_with_regs += current_frame.reg_no * GET_MODE_SIZE (SImode);
+       if (current_frame.fpu_no >= MIN_FMOVEM_REGS)
+-	fsize_with_regs += current_frame.fpu_no * GET_MODE_SIZE (DFmode);
++	fsize_with_regs += (current_frame.fpu_no * GET_MODE_SIZE (DFmode)
++			    + current_frame.fpu_control);
+     }
+ 
+   if (frame_pointer_needed)
+@@ -1215,6 +1250,17 @@
+   if (current_frame.fpu_mask)
+     {
+       gcc_assert (current_frame.fpu_no >= MIN_FMOVEM_REGS);
++      if (TARGET_68881 && current_frame.fpu_control)
++	{
++	  dest = gen_frame_mem (XFmode,
++				gen_rtx_PRE_DEC (Pmode, stack_pointer_rtx));
++	  rtx_insn *insn = emit_insn (gen_fpcontrol_save (dest));
++	  add_reg_note (insn, REG_FRAME_RELATED_EXPR,
++			gen_rtx_SET (stack_pointer_rtx,
++				     plus_constant (Pmode, stack_pointer_rtx,
++						    -12)));
++	  RTX_FRAME_RELATED_P (insn) = 1;
++	}
+       if (TARGET_68881)
+ 	m68k_set_frame_related
+ 	  (m68k_emit_movem (stack_pointer_rtx,
+@@ -1236,6 +1282,9 @@
+ 	    (m68k_emit_movem (stack_pointer_rtx, offset,
+ 			      current_frame.fpu_no, FP0_REG,
+ 			      current_frame.fpu_mask, true, false));
++	  offset += current_frame.fpu_no * GET_MODE_SIZE (DFmode);
++	  if (current_frame.fpu_control)
++	    m68k_cf_fpcontrol (stack_pointer_rtx, offset, true);
+ 	}
+     }
+ 
+@@ -1352,7 +1401,8 @@
+       if (current_frame.reg_no >= MIN_MOVEM_REGS)
+ 	fsize_with_regs += current_frame.reg_no * GET_MODE_SIZE (SImode);
+       if (current_frame.fpu_no >= MIN_FMOVEM_REGS)
+-	fsize_with_regs += current_frame.fpu_no * GET_MODE_SIZE (DFmode);
++	fsize_with_regs += (current_frame.fpu_no * GET_MODE_SIZE (DFmode)
++			    + current_frame.fpu_control);
+     }
+ 
+   if (current_frame.offset + fsize >= 0x8000
+@@ -1465,6 +1515,9 @@
+ 
+   if (current_frame.fpu_no > 0)
+     {
++      HOST_WIDE_INT control = -(current_frame.fpu_control + fsize);
++      rtx control_base = frame_pointer_rtx;
++
+       if (big)
+ 	m68k_emit_movem (gen_rtx_PLUS (Pmode,
+ 				       gen_rtx_REG (Pmode, A1_REG),
+@@ -1489,6 +1542,9 @@
+ 	      m68k_emit_movem (stack_pointer_rtx, offset,
+ 			       current_frame.fpu_no, FP0_REG,
+ 			       current_frame.fpu_mask, false, false);
++	      control_base = stack_pointer_rtx;
++	      control = (offset
++			 + current_frame.fpu_no * GET_MODE_SIZE (DFmode));
+ 	    }
+ 	  else
+ 	    m68k_emit_movem (stack_pointer_rtx, 0,
+@@ -1500,6 +1556,23 @@
+ 			 -(current_frame.foffset + fsize),
+ 			 current_frame.fpu_no, FP0_REG,
+ 			 current_frame.fpu_mask, false, false);
++
++      if (current_frame.fpu_control && TARGET_COLDFIRE)
++	m68k_cf_fpcontrol (control_base, control, false);
++      else if (current_frame.fpu_control)
++	{
++	  rtx addr;
++	  if (restore_from_sp)
++	    addr = gen_rtx_POST_INC (Pmode, stack_pointer_rtx);
++	  else if (big)
++	    addr = plus_constant (Pmode,
++				  gen_rtx_PLUS (Pmode,
++						gen_rtx_REG (Pmode, A1_REG),
++						frame_pointer_rtx), control);
++	  else
++	    addr = plus_constant (Pmode, frame_pointer_rtx, control);
++	  emit_insn (gen_fpcontrol_restore (gen_frame_mem (XFmode, addr)));
++	}
+     }
+ 
+   emit_insn (gen_blockage ());
+@@ -5217,7 +5290,7 @@
+ 
+   /* fmovecr must be emulated on the 68040 and 68060, so it shouldn't be
+      used at all on those chips.  */
+-  if (TUNE_68040_60)
++  if (FOR_68040_60)
+     return 0;
+ 
+   if (! inited_68881_table)
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -37,7 +37,7 @@
+ 
+ #define ASM_CPU_SPEC "\
+ %{m68851}%{mno-68851} %{m68881}%{mno-68881} %{msoft-float:-mno-float} \
+-%{m68020-40:-m68040}%{m68020-60:-m68040}\
++%{m68020-40:-m68040}%{m68020-60:-m68040} \
+ %{mcpu=*:-mcpu=%*}%{march=*:-march=%*}\
+ "
+ #define ASM_PCREL_SPEC "%{" FPIE_OR_FPIC_SPEC ":--pcrel} \
+@@ -261,6 +261,15 @@
+ 			 || m68k_tune == u68020_60)
+ #define TUNE_68060	(m68k_tune == u68060 || m68k_tune == u68020_60)
+ #define TUNE_68040_60	(TUNE_68040 || TUNE_68060)
++
++/* The 68040 and the 68060 do not have all instructions of the 68020 and
++   68881.  The missing ones are emulated, which is slow and does not work
++   without an operating system, so do not use them when the code is for such
++   a CPU, or tuned for it.  */
++#define FOR_68040	(TUNE_68040 || m68k_cpu_uarch == u68040)
++#define FOR_68060	(TUNE_68060 || m68k_cpu_uarch == u68060)
++#define FOR_68040_60	(FOR_68040 || FOR_68060)
++
+ #define TUNE_CPU32	(m68k_tune == ucpu32)
+ #define TUNE_CFV1       (m68k_tune == ucfv1)
+ #define TUNE_CFV2	(m68k_tune == ucfv2)
+@@ -932,6 +941,7 @@
+ /* Variables in m68k.cc; see there for details.  */
+ extern enum target_device m68k_cpu;
+ extern enum uarch_type m68k_tune;
++extern enum uarch_type m68k_cpu_uarch;
+ extern enum fpu_type m68k_fpu;
+ extern unsigned int m68k_cpu_flags;
+ extern unsigned int m68k_tune_flags;
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -79,7 +79,7 @@
+ ;;- be emulated in software by the OS.  It is faster to avoid these
+ ;;- instructions and issue a library call rather than trapping into
+ ;;- the kernel.  The affected instructions are fintrz and fscale.  The
+-;;- TUNE_68040 flag turns the use of the opcodes off.
++;;- FOR_68040 flag turns the use of the opcodes off.
+ 
+ ;;- The '040 also implements a set of new floating-point instructions
+ ;;- which specify the rounding precision in the opcode.  This finally
+@@ -100,7 +100,7 @@
+ ;;- instructions and issue a library call rather than trapping into
+ ;;- the kernel.  The affected instructions are: divs.l <ea>,Dr:Dq;
+ ;;- divu.l <ea>,Dr:Dq; muls.l <ea>,Dr:Dq; mulu.l <ea>,Dr:Dq; and
+-;;- fscale.  The TUNE_68060 flag turns the use of the opcodes off.
++;;- fscale.  The FOR_68060 flag turns the use of the opcodes off.
+ 
+ ;;- Some of these insn's are composites of several m68000 op codes.
+ ;;- The assembler (or final @@??) insures that the appropriate one is
+@@ -130,6 +130,8 @@
+    (UNSPECV_CAS_2	2)
+    (UNSPECV_TAS_1	3)
+    (UNSPECV_TAS_2	4)
++   (UNSPECV_FPCTL_GET	5)
++   (UNSPECV_FPCTL_PUT	6)
+   ])
+ 
+ ;; Registers by name.
+@@ -401,7 +403,7 @@
+ 		      (label_ref (match_operand 4 ""))
+ 		      (pc)))
+    (clobber (match_scratch:DI 0 "=d,d,d,X"))
+-   (clobber (match_scratch:SI 5 "=X,X,X,d"))]
++   (clobber (match_scratch:SI 5 "=X,X,X,&d"))]
+   ""
+ {
+   rtx_code code = GET_CODE (operands[1]);
+@@ -735,7 +737,7 @@
+ 	(match_operator:QI 1 "m68k_cstore_comparison_operator"
+          [(match_operand:FP 2 "register_operand" "")
+ 	  (match_operand:FP 3 "fp_src_operand" "")]))]
+-  "TARGET_HARD_FLOAT && !(TUNE_68060 || TARGET_COLDFIRE_FPU)"
++  "TARGET_HARD_FLOAT && !(FOR_68060 || TARGET_COLDFIRE_FPU)"
+   "if (TARGET_COLDFIRE && operands[2] != const0_rtx)
+      FAIL;")
+ 
+@@ -816,7 +818,7 @@
+ 	(match_operator:QI 1 "m68k_cstore_comparison_operator"
+ 	 [(match_operand:FP 2 "fp_src_operand" "f,f,<FP:dreg>mF,f<FP:dreg>m")
+ 	  (match_operand:FP 3 "fp_src_operand" "f,<FP:dreg>mF,f,H")]))]
+-  "TARGET_HARD_FLOAT && !(TUNE_68060 || TARGET_COLDFIRE_FPU)
++  "TARGET_HARD_FLOAT && !(FOR_68060 || TARGET_COLDFIRE_FPU)
+    && (register_operand (operands[2], <MODE>mode)
+        || register_operand (operands[3], <MODE>mode)
+        || const0_operand (operands[3], <MODE>mode))"
+@@ -2172,9 +2174,9 @@
+ (define_insn "fix_truncdfsi2"
+   [(set (match_operand:SI 0 "nonimmediate_operand" "=dm")
+ 	(fix:SI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+-   (clobber (match_scratch:SI 2 "=d"))
+-   (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++   (clobber (match_scratch:SI 2 "=&d"))
++   (clobber (match_scratch:SI 3 "=&d"))]
++  "TARGET_68881 && FOR_68040"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.l %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2182,9 +2184,9 @@
+ (define_insn "fix_truncdfhi2"
+   [(set (match_operand:HI 0 "nonimmediate_operand" "=dm")
+ 	(fix:HI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+-   (clobber (match_scratch:SI 2 "=d"))
+-   (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++   (clobber (match_scratch:SI 2 "=&d"))
++   (clobber (match_scratch:SI 3 "=&d"))]
++  "TARGET_68881 && FOR_68040"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.w %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2192,9 +2194,9 @@
+ (define_insn "fix_truncdfqi2"
+   [(set (match_operand:QI 0 "nonimmediate_operand" "=dm")
+ 	(fix:QI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+-   (clobber (match_scratch:SI 2 "=d"))
+-   (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++   (clobber (match_scratch:SI 2 "=&d"))
++   (clobber (match_scratch:SI 3 "=&d"))]
++  "TARGET_68881 && FOR_68040"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.b %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2205,13 +2207,13 @@
+ (define_expand "ftrunc<mode>2"
+   [(set (match_operand:FP 0 "nonimmediate_operand" "")
+ 	(fix:FP (match_operand:FP 1 "general_operand" "")))]
+-  "TARGET_HARD_FLOAT && !TUNE_68040"
++  "TARGET_HARD_FLOAT && !FOR_68040"
+   "")
+ 
+ (define_insn "ftrunc<mode>2_68881"
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(fix:FP (match_operand:FP 1 "general_operand" "f<FP:dreg>m")))]
+-  "TARGET_68881 && !TUNE_68040"
++  "TARGET_68881 && !FOR_68040"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fintrz%.x %f1,%0";
+@@ -2296,11 +2298,11 @@
+ ;; add instructions
+ 
+ (define_insn "adddi_lshrdi_63"
+-  [(set (match_operand:DI 0 "nonimmediate_operand" "=d")
+-    (plus:DI (lshiftrt:DI (match_operand:DI 1 "general_operand" "rm")
++  [(set (match_operand:DI 0 "nonimmediate_operand" "=d,&d")
++    (plus:DI (lshiftrt:DI (match_operand:DI 1 "general_operand" "0,rm")
+             (const_int 63))
+         (match_dup 1)))
+-   (clobber (match_scratch:SI 2 "=d"))]
++   (clobber (match_scratch:SI 2 "=&d,&d"))]
+   ""
+ {
+   operands[3] = gen_rtx_REG (SImode, REGNO (operands[0]) + 1);
+@@ -2878,9 +2880,9 @@
+ })
+ 
+ (define_insn "subdi_dishl32"
+-  [(set (match_operand:DI 0 "nonimmediate_operand" "+ro")
++  [(set (match_operand:DI 0 "nonimmediate_operand" "+r,o")
+     (minus:DI (match_dup 0)
+-        (ashift:DI (match_operand:DI 1 "general_operand" "ro")
++        (ashift:DI (match_operand:DI 1 "general_operand" "ro,d")
+             (const_int 32))))]
+   ""
+ {
+@@ -3198,7 +3200,7 @@
+ 	  (truncate:SI (lshiftrt:DI (mult:DI (zero_extend:DI (match_dup 1))
+ 					     (zero_extend:DI (match_dup 2)))
+ 				    (const_int 32))))])]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "")
+ 
+ (define_insn ""
+@@ -3209,7 +3211,7 @@
+ 	(truncate:SI (lshiftrt:DI (mult:DI (zero_extend:DI (match_dup 1))
+ 					   (zero_extend:DI (match_dup 2)))
+ 				  (const_int 32))))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "mulu%.l %2,%3:%0")
+ 
+ ; Match immediate case.  For 2.4 only match things < 2^31.
+@@ -3224,7 +3226,7 @@
+ 	(truncate:SI (lshiftrt:DI (mult:DI (zero_extend:DI (match_dup 1))
+ 					   (match_dup 2))
+ 				  (const_int 32))))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE
+    && (unsigned) INTVAL (operands[2]) <= 0x7fffffff"
+   "mulu%.l %2,%3:%0")
+ 
+@@ -3237,7 +3239,7 @@
+ 	  (truncate:SI (lshiftrt:DI (mult:DI (sign_extend:DI (match_dup 1))
+ 					     (sign_extend:DI (match_dup 2)))
+ 				    (const_int 32))))])]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "")
+ 
+ (define_insn ""
+@@ -3248,7 +3250,7 @@
+ 	(truncate:SI (lshiftrt:DI (mult:DI (sign_extend:DI (match_dup 1))
+ 					   (sign_extend:DI (match_dup 2)))
+ 				  (const_int 32))))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "muls%.l %2,%3:%0")
+ 
+ (define_insn ""
+@@ -3259,7 +3261,7 @@
+ 	(truncate:SI (lshiftrt:DI (mult:DI (sign_extend:DI (match_dup 1))
+ 					   (match_dup 2))
+ 				  (const_int 32))))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "muls%.l %2,%3:%0")
+ 
+ (define_expand "umulsi3_highpart"
+@@ -3271,7 +3273,7 @@
+ 		     (zero_extend:DI (match_operand:SI 2 "general_operand" "")))
+ 	    (const_int 32))))
+      (clobber (match_dup 3))])]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+ {
+   operands[3] = gen_reg_rtx (SImode);
+ 
+@@ -3295,7 +3297,7 @@
+ 		   (zero_extend:DI (match_operand:SI 3 "nonimmediate_operand" "dm")))
+ 	  (const_int 32))))
+    (clobber (match_operand:SI 1 "register_operand" "=d"))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "mulu%.l %3,%0:%1")
+ 
+ (define_insn "const_umulsi3_highpart"
+@@ -3306,7 +3308,7 @@
+ 		   (match_operand:DI 3 "const_uint32_operand" "n"))
+ 	  (const_int 32))))
+    (clobber (match_operand:SI 1 "register_operand" "=d"))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "mulu%.l %3,%0:%1")
+ 
+ (define_expand "smulsi3_highpart"
+@@ -3318,7 +3320,7 @@
+ 		     (sign_extend:DI (match_operand:SI 2 "general_operand" "")))
+ 	    (const_int 32))))
+      (clobber (match_dup 3))])]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+ {
+   operands[3] = gen_reg_rtx (SImode);
+   if (GET_CODE (operands[2]) == CONST_INT)
+@@ -3338,7 +3340,7 @@
+ 		   (sign_extend:DI (match_operand:SI 3 "nonimmediate_operand" "dm")))
+ 	  (const_int 32))))
+    (clobber (match_operand:SI 1 "register_operand" "=d"))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "muls%.l %3,%0:%1")
+ 
+ (define_insn "const_smulsi3_highpart"
+@@ -3349,7 +3351,7 @@
+ 		   (match_operand:DI 3 "const_sint32_operand" "n"))
+ 	  (const_int 32))))
+    (clobber (match_operand:SI 1 "register_operand" "=d"))]
+-  "TARGET_68020 && !TUNE_68060 && !TARGET_COLDFIRE"
++  "TARGET_68020 && !FOR_68060 && !TARGET_COLDFIRE"
+   "muls%.l %3,%0:%1")
+ 
+ (define_expand "mul<mode>3"
+@@ -3405,7 +3407,7 @@
+   "TARGET_68881"
+ {
+   if (GET_CODE (operands[2]) == CONST_DOUBLE
+-      && floating_exact_log2 (operands[2]) && !TUNE_68040_60)
++      && floating_exact_log2 (operands[2]) && !FOR_68040_60)
+     {
+       int i = floating_exact_log2 (operands[2]);
+       operands[2] = GEN_INT (i);
+@@ -4457,13 +4459,13 @@
+   [(set (match_operand:DI 0 "nonimmediate_operand" "=m,a*d")
+     (ashift:DI (sign_extend:DI (match_operand:HI 1 "general_operand" "rm,rm"))
+         (const_int 32)))
+-    (clobber (match_scratch:SI 2 "=a,X"))]
++    (clobber (match_scratch:SI 2 "=&a,X"))]
+   ""
+ {
+   if (GET_CODE (operands[0]) == MEM)
+     {
+     if (GET_CODE (XEXP (operands[0], 0)) == PRE_DEC)
+-      return "clr%.l %0\;move%.w %1,%2\;move%.l %2,%0";
++      return "move%.w %1,%2\;clr%.l %0\;move%.l %2,%0";
+     else if (GET_CODE (XEXP (operands[0], 0)) == POST_INC)
+       return "move%.w %1,%2\;move%.l %2,%0\;clr%.l %0";
+     else
+@@ -4855,7 +4857,7 @@
+   [(set (match_operand:DI 0 "memory_operand" "=o,<")
+ 	(ashiftrt:DI (match_operand:DI 1 "nonimmediate_src_operand" "ro,ro")
+ 		     (const_int 32)))
+-   (clobber (match_scratch:SI 2 "=d,d"))]
++   (clobber (match_scratch:SI 2 "=&d,&d"))]
+   ""
+ {
+   operands[3] = adjust_address (operands[0], SImode,
+@@ -5455,7 +5457,8 @@
+ (define_insn "bsetmemqi"
+   [(set (match_operand:QI 0 "memory_operand" "+m")
+ 	(ior:QI (subreg:QI (ashift:SI (const_int 1)
+-		(match_operand:SI 1 "general_operand" "d")) 3)
++		(and:SI (match_operand:SI 1 "general_operand" "d")
++			(const_int 7))) 3)
+ 	(match_dup 0)))]
+   ""
+   "bset %1,%0"
+@@ -5465,8 +5468,9 @@
+ (define_insn "*bsetmemqi_ext"
+   [(set (match_operand:QI 0 "memory_operand" "+m")
+ 	(ior:QI (subreg:QI (ashift:SI (const_int 1)
+-	    (match_operator:SI 2 "extend_operator"
+-		[(match_operand 1 "general_operand" "d")])) 3)
++	    (and:SI (match_operator:SI 2 "extend_operator"
++			[(match_operand 1 "general_operand" "d")])
++		    (const_int 7))) 3)
+ 	(match_dup 0)))]
+   ""
+   "bset %1,%0"
+@@ -5506,8 +5510,9 @@
+ (define_insn "bclrmemqi"
+   [(set (zero_extract:SI (match_operand:QI 0 "memory_operand" "+m")
+ 	(const_int 1)
+-	(minus:SI (const_int 7)
+-	    (match_operand:SI 1 "general_operand" "d")))
++	(and:SI (minus:SI (const_int 7)
++		    (match_operand:SI 1 "general_operand" "d"))
++		(const_int 7)))
+     (const_int 0))]
+   ""
+   "bclr %1,%0"
+@@ -5517,14 +5522,52 @@
+ (define_insn "*bclrmemqi_ext"
+   [(set (zero_extract:SI (match_operand:QI 0 "memory_operand" "+m")
+ 	(const_int 1)
+-	(minus:SI (const_int 7)
+-	    (match_operator:SI 2 "extend_operator"
+-		[(match_operand 1 "general_operand" "d")])))
++	(and:SI (minus:SI (const_int 7)
++		    (match_operator:SI 2 "extend_operator"
++			[(match_operand 1 "general_operand" "d")]))
++		(const_int 7)))
++    (const_int 0))]
++  ""
++  "bclr %1,%0"
++  [(set_attr "type" "bitrw")])
++
++;; The forms that combine makes when the bit number is masked: bit N & 7
++;; is bit (~N) & 7 when counted from the left.
++(define_insn "*bsetmemqi_mask"
++  [(set (zero_extract:SI (match_operand:QI 0 "memory_operand" "+m")
++	(const_int 1)
++	(and:SI (not:SI (match_operand:SI 1 "general_operand" "d"))
++		(const_int 7)))
++    (const_int 1))]
++  ""
++  "bset %1,%0"
++  [(set_attr "type" "bitrw")])
++
++(define_insn "*bclrmemqi_mask"
++  [(set (zero_extract:SI (match_operand:QI 0 "memory_operand" "+m")
++	(const_int 1)
++	(and:SI (not:SI (match_operand:SI 1 "general_operand" "d"))
++		(const_int 7)))
+     (const_int 0))]
+   ""
+   "bclr %1,%0"
+   [(set_attr "type" "bitrw")])
+ 
++;; Without a mask the bit number has to be known to be 0 to 7: the insns
++;; ignore its other bits (PR 126121), and combine makes this form for all
++;; numbers.
++(define_split
++  [(set (zero_extract:SI (match_operand:QI 0 "memory_operand" "")
++	(const_int 1)
++	(minus:SI (const_int 7) (match_operand:SI 1 "register_operand" "")))
++    (match_operand:SI 2 "const_int_operand" ""))]
++  "(operands[2] == const0_rtx || operands[2] == const1_rtx)
++   && (nonzero_bits (operands[1], SImode) & ~HOST_WIDE_INT_C (7)) == 0"
++  [(set (zero_extract:SI (match_dup 0) (const_int 1)
++	(and:SI (not:SI (match_dup 1)) (const_int 7)))
++    (match_dup 2))]
++  "")
++
+ ;; Special cases of bit-field insns which we should
+ ;; recognize in preference to the general case.
+ ;; These handle aligned 8-bit and 16-bit fields,
+@@ -6262,6 +6305,42 @@
+ }
+   [(set_attr "type" "rts")])
+ 
++;; Save and restore the control registers of the FPU in an interrupt handler.
++
++(define_insn "fpcontrol_save"
++  [(set (match_operand:XF 0 "memory_operand" "=m")
++	(unspec_volatile:XF [(const_int 0)] UNSPECV_FPCTL_GET))]
++  "TARGET_68881"
++  "fmovem%.l %%fpcr/%%fpsr/%%fpiar,%0")
++
++(define_insn "fpcontrol_restore"
++  [(unspec_volatile [(match_operand:XF 0 "memory_operand" "m")]
++		    UNSPECV_FPCTL_PUT)]
++  "TARGET_68881"
++  "fmovem%.l %0,%%fpcr/%%fpsr/%%fpiar")
++
++(define_insn "fpcontrol_save_cf"
++  [(set (match_operand:SI 0 "memory_operand" "=QU")
++	(unspec_volatile:SI [(match_operand 1 "const_int_operand" "n")]
++			    UNSPECV_FPCTL_GET))]
++  "TARGET_COLDFIRE_FPU"
++{
++  static const char *const names[] = {
++    "fmove%.l %%fpcr,%0", "fmove%.l %%fpsr,%0", "fmove%.l %%fpiar,%0" };
++  return names[INTVAL (operands[1])];
++})
++
++(define_insn "fpcontrol_restore_cf"
++  [(unspec_volatile [(match_operand:SI 0 "memory_operand" "QU")
++		     (match_operand 1 "const_int_operand" "n")]
++		    UNSPECV_FPCTL_PUT)]
++  "TARGET_COLDFIRE_FPU"
++{
++  static const char *const names[] = {
++    "fmove%.l %0,%%fpcr", "fmove%.l %0,%%fpsr", "fmove%.l %0,%%fpiar" };
++  return names[INTVAL (operands[1])];
++})
++
+ (define_insn "*m68k_store_multiple"
+   [(match_parallel 0 "" [(match_operand 1 "")])]
+   "m68k_movem_pattern_p (operands[0], NULL, 0, true)"
+--- a/gcc/cp/constexpr.cc
++++ b/gcc/cp/constexpr.cc
+@@ -2782,8 +2782,12 @@
+       vec<constructor_elt, va_gc> *v = CONSTRUCTOR_ELTS (n);
+       constructor_elt *ce;
+       for (HOST_WIDE_INT i = 0; vec_safe_iterate (v, i, &ce); ++i)
+-	if (ce->value && TREE_CODE (ce->value) == CONSTRUCTOR)
+-	  ptrs.safe_push (&ce->value);
++	{
++	  if (ce->index && TREE_CODE (ce->index) == RANGE_EXPR)
++	    ce->index = copy_node (ce->index PASS_MEM_STAT);
++	  if (ce->value && TREE_CODE (ce->value) == CONSTRUCTOR)
++	    ptrs.safe_push (&ce->value);
++	}
+     }
+   return t;
+ }
+--- a/gcc/cse.cc
++++ b/gcc/cse.cc
+@@ -2688,6 +2688,15 @@
+ 	}
+       break;
+ 
++    case SUBREG:
++      /* Two SUBREGs of the same REG are not interchangeable if they differ
++	 in their promotion state.  */
++      if (SUBREG_PROMOTED_VAR_P (x) != SUBREG_PROMOTED_VAR_P (y)
++	  || (SUBREG_PROMOTED_VAR_P (x)
++	      && SUBREG_PROMOTED_GET (x) != SUBREG_PROMOTED_GET (y)))
++	return false;
++      break;
++
+     /*  For commutative operations, check both orders.  */
+     case PLUS:
+     case MULT:
+@@ -2860,7 +2869,14 @@
+ 
+ 	    if (validate_subreg (GET_MODE (x), GET_MODE (inner),
+ 				 inner, SUBREG_BYTE (x)))
+-	      validate_change (insn, &SUBREG_REG (x), inner, 1);
++	      {
++		/* This is going to re-use the existing SUBREG
++		   expression, but the substitution may make the
++		   previously known promotion state invalid.  */
++		validate_change (insn, &SUBREG_REG (x), inner, 1);
++		if (GET_CODE (x) == SUBREG)
++		  SUBREG_PROMOTED_VAR_P (x) = 0;
++	      }
+ 	  }
+ 	return x;
+       }
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -12875,6 +12875,14 @@
+ 	  op0 = adjust_address (op0, mode, 0);
+ 	}
+ 
++      /* On !bitint_extended targets extend VIEW_CONVERT_EXPRs to narrower
++	 _BitInt.  */
++      if (BITINT_TYPE_P (type)
++	  && (!INTEGRAL_TYPE_P (TREE_TYPE (treeop0))
++	      || TYPE_PRECISION (type) < TYPE_PRECISION (TREE_TYPE (treeop0))
++	      || TYPE_UNSIGNED (type) != TYPE_UNSIGNED (TREE_TYPE (treeop0))))
++	return EXTEND_BITINT (op0);
++
+       return op0;
+ 
+     case MODIFY_EXPR:
+--- a/gcc/fold-const.cc
++++ b/gcc/fold-const.cc
+@@ -7979,6 +7979,8 @@
+       return r;
+     case CONSTRUCTOR:
+       tree type = TREE_TYPE (init);
++      if (AGGREGATE_TYPE_P (type) && TYPE_REVERSE_STORAGE_ORDER (type))
++	return 0;
+       HOST_WIDE_INT total_bytes = int_size_in_bytes (type);
+       if (total_bytes < 0)
+ 	return 0;
+--- a/gcc/gimple.cc
++++ b/gcc/gimple.cc
+@@ -3153,9 +3153,17 @@
+    This routine only makes a superficial check for a dereference.  Thus
+    it must only be used if it is safe to return a false negative.  */
+ static bool
+-check_loadstore (gimple *, tree op, tree, void *data)
++check_loadstore (gimple *stmt, tree op, tree, void *data)
+ {
+-  if (TREE_CODE (op) == MEM_REF || TREE_CODE (op) == TARGET_MEM_REF)
++  if (TREE_CODE (op) == MEM_REF
++      || (TREE_CODE (op) == TARGET_MEM_REF
++	  && !TMR_INDEX2 (op)
++	  && (!TMR_INDEX (op)
++	      || (TMR_STEP (op)
++		  && expr_not_equal_to (TMR_STEP (op),
++					wi::one (TYPE_PRECISION (TREE_TYPE
++							(TMR_STEP (op)))),
++					stmt)))))
+     {
+       /* Some address spaces may legitimately dereference zero.  */
+       addr_space_t as = TYPE_ADDR_SPACE (TREE_TYPE (op));
+--- a/gcc/gimple-fold.cc
++++ b/gcc/gimple-fold.cc
+@@ -7123,17 +7123,17 @@
+ 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison)
+ 	{
+ 	  enum tree_code c = gimple_assign_rhs_code (s);
+-	  if ((c == NE_EXPR && integer_zerop (op2))
+-	      || (c == EQ_EXPR && integer_nonzerop (op2)))
+-	    return same_bool_comparison_p (expr, c,
+-					   gimple_assign_rhs1 (s),
+-					   gimple_assign_rhs2 (s));
+-	  if ((c == EQ_EXPR && integer_zerop (op2))
+-	      || (c == NE_EXPR && integer_nonzerop (op2)))
+-	    return same_bool_comparison_p (expr,
+-					   invert_tree_comparison (c, false),
+-					   gimple_assign_rhs1 (s),
+-					   gimple_assign_rhs2 (s));
++	  tree rhs1 = gimple_assign_rhs1 (s);
++	  if ((code == EQ_EXPR || code == NE_EXPR)
++	      && TREE_CODE (op2) == INTEGER_CST)
++	    {
++	      /* OP1 == 0 and OP1 != true test the inverse.  */
++	      if ((code == EQ_EXPR) == integer_zerop (op2))
++		c = invert_tree_comparison (c, HONOR_NANS (rhs1));
++	      return (c != ERROR_MARK
++		      && same_bool_comparison_p (expr, c, rhs1,
++						 gimple_assign_rhs2 (s)));
++	    }
+ 	}
+     }
+   return false;
+--- a/gcc/gimple-if-to-switch.cc
++++ b/gcc/gimple-if-to-switch.cc
+@@ -444,6 +444,12 @@
+ 	    || info->m_ranges[i].in_p != in_p)
+ 	  goto exit;
+ 
++      /* The IOR of several ranges is the union of the ranges only when
++	 each range is an IN_P range.  The IOR of anti-ranges is the
++	 complement of their intersection.  */
++      if (info->m_ranges.length () > 1 && !in_p)
++	goto exit;
++
+       info->record_phi_mapping (info->m_true_edge,
+ 				&info->m_true_edge_phi_mapping);
+       info->record_phi_mapping (info->m_false_edge,
+--- a/gcc/gimple-range-cache.cc
++++ b/gcc/gimple-range-cache.cc
+@@ -1738,11 +1738,28 @@
+   else
+     bb = get_immediate_dominator (CDI_DOMINATORS, start_bb);
+ 
++  bool abnormal_dominator = false;
+   // Search until a value is found, pushing blocks which may need calculating.
+   for ( ; bb; prev_bb = bb, bb = get_immediate_dominator (CDI_DOMINATORS, bb))
+     {
+-      // Accumulate any block exit inferred ranges.
+-      infer_oracle ().maybe_adjust_range (infer, name, bb);
++      if (has_abnormal_call_or_eh_pred_edge_p (prev_bb))
++	abnormal_dominator = true;
++
++      // find the taken outgoing edge and check if it is abnormal.
++      if (!abnormal_dominator)
++	{
++	  edge e;
++	  edge_iterator ei;
++	  FOR_EACH_EDGE (e, ei, bb->succs)
++	    if (dominated_by_p (CDI_DOMINATORS, prev_bb, e->dest))
++	      {
++		if (e->flags & (EDGE_ABNORMAL | EDGE_EH))
++		  abnormal_dominator = true;
++		break;
++	      }
++	  // Accumulate any block exit inferred ranges.
++	  infer_oracle ().maybe_adjust_range (infer, name, bb);
++	}
+ 
+       // This block has an outgoing range.
+       if (gori ().has_edge_range_p (name, bb))
+@@ -1829,9 +1846,8 @@
+ 	}
+     }
+ 
+-  // Apply non-null if appropriate.
+-  if (!has_abnormal_call_or_eh_pred_edge_p (start_bb))
+-    r.intersect (infer);
++  // Apply any inferred ranges discovered.
++  r.intersect (infer);
+ 
+   if (DEBUG_RANGE_CACHE)
+     {
+@@ -1874,16 +1890,19 @@
+   if (infer.num () == 0)
+     return;
+ 
+-  // Do not update the on-entry cache for block ending stmts.
++  // Do not update the on-entry cache for block ending stmts if there is
++  // an outgoing abnormal edge.  Any outgoing abnormal edge makes the
++  // value unsafe to use.
+   if (stmt_ends_bb_p (s))
+     {
+       edge_iterator ei;
+       edge e;
+       FOR_EACH_EDGE (e, ei, gimple_bb (s)->succs)
+-	if (!(e->flags & (EDGE_ABNORMAL|EDGE_EH)))
+-	  break;
+-      if (e == NULL)
+-	update = false;
++	if (e->flags & (EDGE_ABNORMAL|EDGE_EH))
++	  {
++	    update = false;
++	    break;
++	  }
+     }
+ 
+   infer_oracle ().add_ranges (s, infer);
+--- a/gcc/gimple-range-fold.cc
++++ b/gcc/gimple-range-fold.cc
+@@ -1121,7 +1121,6 @@
+   tree phi_def = gimple_phi_result (phi);
+   tree type = gimple_range_type (phi);
+   value_range arg_range (type);
+-  value_range equiv_range (type);
+   unsigned x;
+ 
+   if (!type)
+@@ -1131,7 +1130,6 @@
+   tree single_arg = NULL_TREE;
+   bool seen_arg = false;
+ 
+-  relation_oracle *oracle = &(src.query()->relation ());
+   // Start with an empty range, unioning in each argument's range.
+   r.set_undefined ();
+   for (x = 0; x < gimple_phi_num_args (phi); x++)
+@@ -1148,15 +1146,8 @@
+ 
+       if (!arg_range.undefined_p ())
+ 	{
++	  r.union_ (arg_range);
+ 	  // Register potential dependencies for stale value tracking.
+-	  // Likewise, if the incoming PHI argument is equivalent to this
+-	  // PHI definition, it provides no new info.  Accumulate these ranges
+-	  // in case all arguments are equivalences.
+-	  if (oracle->query (e, arg, phi_def) == VREL_EQ)
+-	    equiv_range.union_(arg_range);
+-	  else
+-	    r.union_ (arg_range);
+-
+ 	  if (gimple_range_ssa_p (arg) && src.gori_ssa ())
+ 	    src.gori_ssa ()->register_dependency (phi_def, arg);
+ 	}
+@@ -1175,10 +1166,6 @@
+ 	break;
+     }
+ 
+-  // If all arguments were equivalences, use the equivalence ranges as no
+-  // arguments were processed.
+-  if (r.undefined_p () && !equiv_range.undefined_p ())
+-    r = equiv_range;
+ 
+   // If the PHI boils down to a single effective argument, look at it.
+   if (single_arg)
+--- a/gcc/gimple-range-infer.cc
++++ b/gcc/gimple-range-infer.cc
+@@ -36,6 +36,7 @@
+ #include "gimple-walk.h"
+ #include "cfganal.h"
+ #include "tree-dfa.h"
++#include "fold-const.h"
+ 
+ // Create the global oracle.
+ 
+@@ -61,9 +62,17 @@
+ // stmt range inference instance.
+ 
+ static bool
+-non_null_loadstore (gimple *, tree op, tree, void *data)
++non_null_loadstore (gimple *stmt, tree op, tree, void *data)
+ {
+-  if (TREE_CODE (op) == MEM_REF || TREE_CODE (op) == TARGET_MEM_REF)
++  if (TREE_CODE (op) == MEM_REF
++      || (TREE_CODE (op) == TARGET_MEM_REF
++	  && !TMR_INDEX2 (op)
++	  && (!TMR_INDEX (op)
++	      || (TMR_STEP (op)
++		  && expr_not_equal_to (TMR_STEP (op),
++					wi::one (TYPE_PRECISION (TREE_TYPE
++							(TMR_STEP (op)))),
++					stmt)))))
+     {
+       /* Some address spaces may legitimately dereference zero.  */
+       addr_space_t as = TYPE_ADDR_SPACE (TREE_TYPE (op));
+--- a/gcc/gimple-range-op.cc
++++ b/gcc/gimple-range-op.cc
+@@ -155,7 +155,15 @@
+ 	  // VIEW_CONVERT_EXPR needs to descend one level deeper to pick
+ 	  // up the symbolic operand.
+ 	  if (TREE_CODE (m_op1) == VIEW_CONVERT_EXPR)
+-	    m_op1 = TREE_OPERAND (m_op1, 0);
++	    {
++	      m_op1 = TREE_OPERAND (m_op1, 0);
++	      // VCE of a load not the same as a VCE of a SSA name.
++	      // A VCE of a load does not have an undefined behavior
++	      // when it is loading a full value.
++	      // So skip the load case.
++	      if (TREE_CODE (m_op1) != SSA_NAME)
++		return;
++	    }
+ 	  if (gimple_num_ops (m_stmt) >= 3)
+ 	    m_op2 = gimple_assign_rhs2 (m_stmt);
+ 	  // Check that operands are supported types.  One check is enough.
+@@ -467,6 +475,8 @@
+   return true;
+ }
+ 
++extern frange float_widen_lhs_range (tree, const frange &);
++
+ class cfn_sqrt : public range_operator
+ {
+ public:
+@@ -573,7 +583,10 @@
+ 	  frange_nextafter (TYPE_MODE (type), lb, dconstninf);
+ 	if (real_less (&dconst0, &lb))
+ 	  {
+-	    REAL_VALUE_TYPE op = lb;
++	    frange wlhs (type, lb, dconstinf);
++	    wlhs.clear_nan ();
++	    REAL_VALUE_TYPE op
++	      = float_widen_lhs_range (type, wlhs).lower_bound ();
+ 	    frange_arithmetic (MULT_EXPR, type, lb, op, op, dconstninf);
+ 	  }
+ 	else
+@@ -587,7 +600,10 @@
+ 	  frange_nextafter (TYPE_MODE (type), ub, dconstinf);
+ 	if (real_isfinite (&ub))
+ 	  {
+-	    REAL_VALUE_TYPE op = ub;
++	    frange wlhs (type, dconstninf, ub);
++	    wlhs.clear_nan ();
++	    REAL_VALUE_TYPE op
++	      = float_widen_lhs_range (type, wlhs).upper_bound ();
+ 	    frange_arithmetic (MULT_EXPR, type, ub, op, op, dconstinf);
+ 	  }
+ 	else
+--- a/gcc/gimple-range-path.cc
++++ b/gcc/gimple-range-path.cc
+@@ -690,6 +690,11 @@
+ path_range_query::maybe_register_phi_relation (gphi *phi, edge e)
+ {
+   tree arg = gimple_phi_arg_def (phi, e->dest_idx);
++  tree result = gimple_phi_result (phi);
++
++  // RESULT gets a new value here, whatever ARG is, so the relations of its
++  // old one do not hold any longer: PR 129851.
++  get_path_oracle ()->killing_def (result);
+ 
+   if (!gimple_range_ssa_p (arg))
+     return;
+@@ -698,7 +703,6 @@
+     return;
+ 
+   basic_block bb = gimple_bb (phi);
+-  tree result = gimple_phi_result (phi);
+ 
+   // Avoid recording the equivalence if the arg is defined in this
+   // block, as that could create an ordering problem.
+@@ -708,7 +712,6 @@
+   if (dump_file && (dump_flags & TDF_DETAILS))
+     fprintf (dump_file, "maybe_register_phi_relation in bb%d:", bb->index);
+ 
+-  get_path_oracle ()->killing_def (result);
+   m_relation->record (entry_bb (), VREL_EQ, arg, result);
+ }
+ 
+--- a/gcc/gimple-ssa-isolate-paths.cc
++++ b/gcc/gimple-ssa-isolate-paths.cc
+@@ -51,7 +51,15 @@
+ static bool
+ check_loadstore (gimple *stmt, tree op, tree, void *data)
+ {
+-  if ((TREE_CODE (op) == MEM_REF || TREE_CODE (op) == TARGET_MEM_REF)
++  if ((TREE_CODE (op) == MEM_REF
++       || (TREE_CODE (op) == TARGET_MEM_REF
++	   && !TMR_INDEX2 (op)
++	   && (!TMR_INDEX (op)
++	       || (TMR_STEP (op)
++		   && expr_not_equal_to (TMR_STEP (op),
++					 wi::one (TYPE_PRECISION (TREE_TYPE
++							(TMR_STEP (op)))),
++					 stmt)))))
+       && operand_equal_p (TREE_OPERAND (op, 0), (tree)data, 0))
+     {
+       TREE_THIS_VOLATILE (op) = 1;
+--- a/gcc/gimple-ssa-sprintf.cc
++++ b/gcc/gimple-ssa-sprintf.cc
+@@ -2182,8 +2182,10 @@
+       /* A wide character can result in as few as zero bytes.  */
+       res.range.min = 0;
+ 
++      /* A negative value is represented by -1.  It converts to a wide
++	 character outside the ASCII range.  */
+       HOST_WIDE_INT min, max;
+-      if (get_int_range (arg, dir.info->callstmt, &min, &max, false, 0,
++      if (get_int_range (arg, dir.info->callstmt, &min, &max, false, -1,
+ 			 ptr_qry.rvals))
+ 	{
+ 	  if (min == 0 && max == 0)
+@@ -2196,7 +2198,7 @@
+ 	      res.range.max = 1;
+ 	      res.range.likely = res.range.unlikely = 1;
+ 	    }
+-	  else if (min >= 0 && min < 128)
++	  else if (min >= 0 && max < 128)
+ 	    {
+ 	      /* Be conservative if the target execution character set
+ 		 is not a 1-to-1 mapping to the source character set or
+--- a/gcc/ifcvt.cc
++++ b/gcc/ifcvt.cc
+@@ -1086,6 +1086,60 @@
+   return NULL_RTX;
+ }
+ 
++struct noce_cc_reg_set
++{
++  HARD_REG_SET set;
++  unsigned int fixed_regno1;
++  unsigned int fixed_regno2;
++};
++
++/* If DEST is a hard condition-code register, add it to the set in DATA.
++   PAT is the SET or CLOBBER that writes DEST.  */
++
++static void
++noce_record_cc_reg_set (rtx dest, const_rtx pat ATTRIBUTE_UNUSED, void *data)
++{
++  noce_cc_reg_set *cc_regs = (noce_cc_reg_set *) data;
++
++  if (REG_P (dest) && HARD_REGISTER_P (dest)
++      && (GET_MODE_CLASS (GET_MODE (dest)) == MODE_CC
++	  || REGNO (dest) == targetm.flags_regnum
++	  || REGNO (dest) == cc_regs->fixed_regno1
++	  || REGNO (dest) == cc_regs->fixed_regno2))
++    add_to_hard_reg_set (&cc_regs->set, GET_MODE (dest), REGNO (dest));
++}
++
++/* Return true if SEQ writes a condition-code register that still holds a
++   value which is live on exit from TEST_BB.
++
++   An if-converted sequence is emitted immediately before the jump that ends
++   TEST_BB, and the conversion then removes that jump, so a condition code
++   that is live out of TEST_BB is one which a later block still reads.
++   Expanding a conditional move can emit a fresh comparison, and that would
++   destroy it.  */
++
++static bool
++noce_clobbers_live_cc_p (basic_block test_bb, rtx_insn *seq)
++{
++  noce_cc_reg_set cc_regs;
++  CLEAR_HARD_REG_SET (cc_regs.set);
++  cc_regs.fixed_regno1 = INVALID_REGNUM;
++  cc_regs.fixed_regno2 = INVALID_REGNUM;
++  targetm.fixed_condition_code_regs (&cc_regs.fixed_regno1,
++				     &cc_regs.fixed_regno2);
++  for (rtx_insn *insn = seq; insn; insn = NEXT_INSN (insn))
++    note_stores (insn, noce_record_cc_reg_set, &cc_regs);
++
++  bitmap live_out = df_get_live_out (test_bb);
++  hard_reg_set_iterator hrsi;
++  unsigned int regno;
++  EXECUTE_IF_SET_IN_HARD_REG_SET (cc_regs.set, 0, regno, hrsi)
++    if (bitmap_bit_p (live_out, regno))
++      return true;
++
++  return false;
++}
++
+ /* Return sequence of instructions generated by if conversion.  This
+    function calls end_sequence() to end the current stream, ensures
+    that the instructions are unshared, recognizable non-jump insns.
+@@ -1120,6 +1174,10 @@
+ 	|| (cc && set_of (cc, insn)))
+       return NULL;
+ 
++  /* CC above only covers the condition code read by the converted branch.  */
++  if (noce_clobbers_live_cc_p (if_info->test_bb, seq))
++    return NULL;
++
+   return seq;
+ }
+ 
+@@ -3815,6 +3873,11 @@
+ 	|| recog_memoized (insn) == -1)
+       return false;
+ 
++  /* This path does not go through end_ifcvt_sequence, so apply the same rule
++     about condition codes that outlive the if-region.  */
++  if (noce_clobbers_live_cc_p (test_bb, seq))
++    return false;
++
+   emit_insn_before_setloc (seq, if_info->jump,
+ 			   INSN_LOCATION (insn_info.last ()->unmodified_insn));
+ 
+--- a/gcc/ipa-cp.cc
++++ b/gcc/ipa-cp.cc
+@@ -5787,6 +5787,44 @@
+   return avl.superset_of_p (existing);
+ }
+ 
++/* Determine whether CS also brings all polymorphic contexts that NODE is
++   specialized for.  */
++
++static bool
++cgraph_edge_brings_all_contexts_for_node (struct cgraph_edge *cs,
++					  struct cgraph_node *node)
++{
++  ipa_node_params *dest_info = ipa_node_params_sum->get (node);
++  unsigned count = dest_info->known_contexts.length ();
++  if (!count)
++    return true;
++
++  ipa_node_params *caller_info = ipa_node_params_sum->get (cs->caller);
++  ipa_edge_args *args = ipa_edge_args_sum->get (cs);
++  for (unsigned i = 0; i < count; i++)
++    {
++      ipa_polymorphic_call_context ctx = dest_info->known_contexts[i];
++      if (ctx.useless_p ())
++	continue;
++
++      if (!args || i >= (unsigned) ipa_get_cs_argument_count (args))
++	return false;
++      ipa_jump_func *jump_func = ipa_get_ith_jump_func (args, i);
++      ipa_polymorphic_call_context edge_ctx
++	= ipa_context_from_jfunc (caller_info, cs, i, jump_func);
++      if (edge_ctx.useless_p ())
++	return false;
++      if (edge_ctx.equal_to (ctx))
++	continue;
++      /* Also accept a context that is more precise than the one NODE has been
++	 specialized for.  */
++      ctx.combine_with (edge_ctx);
++      if (!edge_ctx.equal_to (ctx))
++	return false;
++    }
++  return true;
++}
++
+ /* Given an original NODE and a VAL for which we have already created a
+    specialized clone, look whether there are incoming edges that still lead
+    into the old node but now also bring the requested value and also conform to
+@@ -5807,7 +5845,8 @@
+ 	{
+ 	  if (cgraph_edge_brings_value_p (cs, src, node, val)
+ 	      && cgraph_edge_brings_all_scalars_for_node (cs, val->spec_node)
+-	      && cgraph_edge_brings_all_agg_vals_for_node (cs, val->spec_node))
++	      && cgraph_edge_brings_all_agg_vals_for_node (cs, val->spec_node)
++	      && cgraph_edge_brings_all_contexts_for_node (cs, val->spec_node))
+ 	    {
+ 	      if (dump_file)
+ 		fprintf (dump_file, " - adding an extra caller %s of %s\n",
+--- a/gcc/ipa-fnsummary.cc
++++ b/gcc/ipa-fnsummary.cc
+@@ -446,12 +446,6 @@
+ 	  continue;
+ 	}
+ 
+-      if (c->code == ipa_predicate::is_not_constant)
+-	{
+-	  nonspec_clause |= 1 << (i + ipa_predicate::first_dynamic_condition);
+-	  continue;
+-	}
+-
+       if (val && TYPE_SIZE (c->type) == TYPE_SIZE (TREE_TYPE (val)))
+ 	{
+ 	  if (c->type != TREE_TYPE (val))
+@@ -479,7 +473,19 @@
+ 		val = NULL_TREE;
+ 	    }
+ 
+-	  res = val
++	  /* PR ipa/129298: the test is only known to be true for a real
++	     constant.  __builtin_constant_p is false for the address of a
++	     variable, and for a sum with it, although they are invariants.  */
++	  if (c->code == ipa_predicate::is_not_constant
++	      && val
++	      && CONSTANT_CLASS_P (val))
++	    {
++	      nonspec_clause
++		|= 1 << (i + ipa_predicate::first_dynamic_condition);
++	      continue;
++	    }
++
++	  res = val && c->code != ipa_predicate::is_not_constant
+ 	    ? fold_binary_to_constant (c->code, boolean_type_node, val, c->val)
+ 	    : NULL;
+ 
+@@ -495,6 +501,7 @@
+ 	}
+       if (c->operand_num < (int) avals->m_known_value_ranges.length ()
+ 	  && !c->agg_contents
++	  && c->code != ipa_predicate::is_not_constant
+ 	  && (!val || TREE_CODE (val) != INTEGER_CST))
+ 	{
+ 	  value_range vr (avals->m_known_value_ranges[c->operand_num]);
+@@ -1713,7 +1720,8 @@
+       || gimple_call_num_args (set_stmt) != 1)
+     return;
+   op2 = gimple_call_arg (set_stmt, 0);
+-  if (!decompose_param_expr (fbi, set_stmt, op2, &index, &param_type, &aggpos))
++  if (!decompose_param_expr (fbi, set_stmt, op2, &index, &param_type, &aggpos,
++			     &param_ops))
+     return;
+   if (!aggpos.by_ref)
+     add_builtin_constant_p_parm (summary, index);
+@@ -1721,10 +1729,12 @@
+     {
+       ipa_predicate p = add_condition (summary, params_summary, index,
+ 		     		   param_type, &aggpos,
+-				   ipa_predicate::is_not_constant, NULL_TREE);
++				   ipa_predicate::is_not_constant, NULL_TREE,
++				   param_ops);
+       e->aux = edge_predicate_pool.allocate ();
+       *(ipa_predicate *) e->aux = p;
+     }
++  vec_free (param_ops);
+ }
+ 
+ 
+--- a/gcc/ipa-param-manipulation.cc
++++ b/gcc/ipa-param-manipulation.cc
+@@ -1590,9 +1590,25 @@
+ 		    repl = av.value;
+ 		  else
+ 		    {
+-		      repl = create_tmp_var (TREE_TYPE (av.value),
+-					     "removed_ipa_cp");
+-		      gimple *init_stmt = gimple_build_assign (repl, av.value);
++		      /* The replacement stands for the whole memory, which the
++			 function may also access with other types, for example
++			 when it is a part of a union.  A type with fewer bits
++			 than its mode, like _Bool, cannot hold these values
++			 (PR 127113).  */
++		      tree value = av.value;
++		      tree type = TREE_TYPE (value);
++		      if (INTEGRAL_TYPE_P (type)
++			  && SCALAR_INT_MODE_P (TYPE_MODE (type))
++			  && !type_has_mode_precision_p (type))
++			{
++			  unsigned bits
++			    = GET_MODE_BITSIZE (SCALAR_INT_TYPE_MODE (type));
++			  type = build_nonstandard_integer_type
++			    (bits, TYPE_UNSIGNED (type));
++			  value = fold_convert (type, value);
++			}
++		      repl = create_tmp_var (type, "removed_ipa_cp");
++		      gimple *init_stmt = gimple_build_assign (repl, value);
+ 		      m_split_agg_csts_inits.safe_push (init_stmt);
+ 		    }
+ 		  register_replacement (m_oparms[parm_num], av.unit_offset,
+--- a/gcc/ipa-prop.cc
++++ b/gcc/ipa-prop.cc
+@@ -6407,7 +6407,8 @@
+ 	continue;
+ 
+       if (!ipa_load_from_parm_agg (m_fbi, m_descriptors, stmt, rhs, &index,
+-				   &bit_offset, &size, &by_ref))
++				   &bit_offset, &size, &by_ref)
++	  || (bit_offset % BITS_PER_UNIT) != 0)
+ 	continue;
+       unsigned unit_offset = bit_offset / BITS_PER_UNIT;
+       ipa_argagg_value_list avl (m_ts);
+@@ -6476,7 +6477,11 @@
+   cgraph_node *node = cgraph_node::get (func->decl);
+   ipcp_transformation *ts = ipcp_get_transformation_summary (node);
+ 
+-  if (!ts || !ts->m_agg_values)
++  if (!ts
++      || !ts->m_agg_values
++      || bit_offset < 0
++      || (bit_offset % BITS_PER_UNIT) != 0
++      || (HOST_WIDE_INT) (bit_offset / BITS_PER_UNIT) > UINT_MAX)
+     return NULL_TREE;
+ 
+   int index = ts->get_param_index (func->decl, parm);
+--- a/gcc/ipa-split.cc
++++ b/gcc/ipa-split.cc
+@@ -1835,6 +1835,15 @@
+       return 0;
+     }
+ 
++  /* A call that must be a tail call ends the life of the local variables,
++     and the parts would share them (PR 129733).  */
++  if (cfun->has_musttail)
++    {
++      if (dump_file)
++	fprintf (dump_file, "Not splitting: has a musttail call.\n");
++      return 0;
++    }
++
+   /* See if it makes sense to try to split.
+      It makes sense to split if we inline, that is if we have direct calls to
+      handle or direct calls are possibly going to appear as result of indirect
+--- a/gcc/ipa-sra.cc
++++ b/gcc/ipa-sra.cc
+@@ -1958,6 +1958,13 @@
+     {
+       gcc_checking_assert (call_info);
+ 
++      if (desc->param_number > UCHAR_MAX)
++	{
++	  disqualify_split_candidate (desc, "Caller parameter with a large "
++				      "index passed in a call.");
++	  return;
++	}
++
+       if (!deref)
+ 	record_nonregister_call_use (desc, call_info, offset / BITS_PER_UNIT,
+ 				     size / BITS_PER_UNIT);
+--- a/gcc/match.pd
++++ b/gcc/match.pd
+@@ -3634,7 +3634,9 @@
+ 			(bit_xor:c @0 INTEGER_CST@3)) integer_zerop)
+ 	 (signed_integer_sat_val @0)
+ 	 @2)
+-  (if (wi::bit_and (wi::to_wide (@1), wi::to_wide (@3)) == 0)))
++  /* (X ^ C3) < 0 has to test that X has the sign of IMM, so C3 and IMM
++     need opposite signs.  The source form above has C3 == ~IMM.  */
++  (if (tree_int_cst_sign_bit (@1) != tree_int_cst_sign_bit (@3))))
+ 
+ (match (signed_integer_sat_add @0 @1)
+   /* T SUM = (T)((UT)X + (UT)-1);
+@@ -3951,7 +3953,8 @@
+    (if ((TREE_CODE (@1) == INTEGER_CST
+ 	 && TREE_CODE (@2) == INTEGER_CST)
+ 	|| ((INTEGRAL_TYPE_P (TREE_TYPE (@1))
+-   || (VECTOR_TYPE_P (TREE_TYPE (@1))
++   || ((VECTOR_INTEGER_TYPE_P (TREE_TYPE (@1))
++	|| VECTOR_BOOLEAN_TYPE_P (TREE_TYPE (@1)))
+    && expand_vec_cmp_expr_p (TREE_TYPE (@1), type, code2))
+ 	     || POINTER_TYPE_P (TREE_TYPE (@1)))
+ 	    && bitwise_equal_p (@1, @2)))
+@@ -4042,7 +4045,8 @@
+   (if ((TREE_CODE (@1) == INTEGER_CST
+ 	&& TREE_CODE (@2) == INTEGER_CST)
+        || ((INTEGRAL_TYPE_P (TREE_TYPE (@1))
+-       || (VECTOR_TYPE_P (TREE_TYPE (@1))
++       || ((VECTOR_INTEGER_TYPE_P (TREE_TYPE (@1))
++	    || VECTOR_BOOLEAN_TYPE_P (TREE_TYPE (@1)))
+        && expand_vec_cmp_expr_p (TREE_TYPE (@1), type, code2))
+ 	    || POINTER_TYPE_P (TREE_TYPE (@1)))
+ 	   && operand_equal_p (@1, @2)))
+@@ -4232,7 +4236,8 @@
+    (op:c (cmp1:c @0 @1) (cmp2 @0 @1))
+    (if (INTEGRAL_TYPE_P (TREE_TYPE (@0))
+       || POINTER_TYPE_P (TREE_TYPE (@0))
+-      || (VECTOR_TYPE_P (TREE_TYPE (@1))
++      || ((VECTOR_INTEGER_TYPE_P (TREE_TYPE (@1))
++	   || VECTOR_BOOLEAN_TYPE_P (TREE_TYPE (@1)))
+       && expand_vec_cmp_expr_p (TREE_TYPE (@0), type, rcmp)))
+     (rcmp @0 @1)))))
+ 
+@@ -4244,7 +4249,8 @@
+   (eq:c (cmp1:c @0 @1) (cmp2 @0 @1))
+   (if (INTEGRAL_TYPE_P (TREE_TYPE (@0))
+ 		|| POINTER_TYPE_P (TREE_TYPE (@0))
+-      || (VECTOR_TYPE_P (TREE_TYPE (@0))
++      || ((VECTOR_INTEGER_TYPE_P (TREE_TYPE (@1))
++	   || VECTOR_BOOLEAN_TYPE_P (TREE_TYPE (@1)))
+       && expand_vec_cmp_expr_p (TREE_TYPE (@0), type,  rcmp)))
+     (rcmp @0 @1))))
+ 
+@@ -6741,7 +6747,7 @@
+ 		     || TYPE_SIGN (c2_type) == TYPE_SIGN (from_type)))))
+ 	{
+ 	  tree_code ncmp = cmp == GE_EXPR ? LE_EXPR : GT_EXPR;
+-	  widest_int c1 = wi::mask<widest_int>(TYPE_PRECISION (type) - 1, 0);
++	  widest_int c1 = wi::mask<widest_int>(TYPE_PRECISION (c1_type) - 1, 0);
+ 	  code = minmax_from_comparison (ncmp, @1, c1, wi::to_widest (@2));
+ 	}
+ 
+@@ -7597,9 +7603,11 @@
+  (ltgt @0 @0)
+  (if (!flag_trapping_math || !tree_expr_maybe_nan_p (@0))
+   { constant_boolean_node (false, type); }))
++/* LTGT raises an exception for a quiet NaN, ORDERED and NE do not.  */
+ (simplify
+  (bit_and:c (ordered @0 @1) (ne @0 @1))
+- (ltgt @0 @1))
++ (if (!flag_trapping_math || !HONOR_NANS (@0))
++  (ltgt @0 @1)))
+ 
+ /* x == ~x -> false */
+ /* x != ~x -> true */
+@@ -12260,8 +12268,7 @@
+    (if (type_has_mode_precision_p (type)
+ 	&& tree_fits_uhwi_p (@1)
+ 	&& tree_fits_uhwi_p (@3)
+-	&& tree_fits_uhwi_p (@4)
+-	&& ((~((HOST_WIDE_INT_1U << tree_to_uhwi (@1)) - 1)) & tree_to_uhwi (@4)) == 0
++	&& (wi::mask (tree_to_uhwi (@1), true, TYPE_PRECISION (type)) & wi::to_wide (@4)) == 0
+         && (tree_to_uhwi (@1) + tree_to_uhwi (@3)) == TYPE_PRECISION (type)
+         && TYPE_UNSIGNED (type)
+         && @0 == @2)
+@@ -12274,9 +12281,8 @@
+ 	     (rshift @3 INTEGER_CST@4))
+    (if (type_has_mode_precision_p (type)
+ 	&& tree_fits_uhwi_p (@1)
+-	&& tree_fits_uhwi_p (@2)
+ 	&& tree_fits_uhwi_p (@4)
+-	&& (((((HOST_WIDE_INT_1U << tree_to_uhwi (@1)) - 1)) & tree_to_uhwi (@2)) == 0)
++	&& ((wi::mask (tree_to_uhwi (@1), false, TYPE_PRECISION (type)) & wi::to_wide (@2)) == 0)
+         && (tree_to_uhwi (@1) + tree_to_uhwi (@4)) == TYPE_PRECISION (type)
+         && TYPE_UNSIGNED (type)
+         && @0 == @3)
+--- a/gcc/multiple_target.cc
++++ b/gcc/multiple_target.cc
+@@ -190,7 +190,7 @@
+ 		}
+ 
+ 	      symtab_node *source = ref->referring;
+-	      source->create_reference (inode, IPA_REF_ADDR);
++	      source->create_reference (inode, IPA_REF_ADDR, ref->stmt);
+ 	    }
+ 	  else if (ref->use == IPA_REF_ALIAS)
+ 	    {
+--- a/gcc/range-op.cc
++++ b/gcc/range-op.cc
+@@ -3273,16 +3273,21 @@
+   return true;
+ }
+ 
+-// VIEW_CONVERT_EXPR works like a cast between integral values.
+-// If the number of bits are not the same, behaviour is undefined,
+-// so cast behaviour still works.
++// VIEW_CONVERT_EXPR works like a cast between integral values
++// in some cases.
+ 
+ bool
+ operator_view::fold_range (irange &r, tree type,
+ 			   const irange &op1, const irange &op2,
+ 			   relation_trio rel) const
+ {
+-  return m_cast.fold_range (r, type, op1, op2, rel);
++  if (op1.undefined_p ())
++    return false;
++  unsigned lhs_prec = TYPE_PRECISION (type);
++  unsigned op1_prec = TYPE_PRECISION (op1.type ());
++  if (lhs_prec <= op1_prec || TREE_CODE (op1.type ()) == BOOLEAN_TYPE)
++    return m_cast.fold_range (r, type, op1, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3290,14 +3295,27 @@
+ 			   const prange &op1, const prange &op2,
+ 			   relation_trio rel) const
+ {
+-  return m_cast.fold_range (r, type, op1, op2, rel);
++  if (op1.undefined_p ())
++    return false;
++  unsigned lhs_prec = TYPE_PRECISION (type);
++  unsigned op1_prec = TYPE_PRECISION (op1.type ());
++  if (lhs_prec <= op1_prec)
++    return m_cast.fold_range (r, type, op1, op2, rel);
++  return false;
+ }
++
+ bool
+ operator_view::fold_range (irange &r, tree type,
+ 			   const prange &op1, const irange &op2,
+ 			   relation_trio rel) const
+ {
+-  return m_cast.fold_range (r, type, op1, op2, rel);
++  if (op1.undefined_p ())
++    return false;
++  unsigned lhs_prec = TYPE_PRECISION (type);
++  unsigned op1_prec = TYPE_PRECISION (op1.type ());
++  if (lhs_prec <= op1_prec)
++    return m_cast.fold_range (r, type, op1, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3305,7 +3323,13 @@
+ 			   const irange &op1, const prange &op2,
+ 			   relation_trio rel) const
+ {
+-  return m_cast.fold_range (r, type, op1, op2, rel);
++  if (op1.undefined_p ())
++    return false;
++  unsigned lhs_prec = TYPE_PRECISION (type);
++  unsigned op1_prec = TYPE_PRECISION (op1.type ());
++  if (lhs_prec <= op1_prec)
++    return m_cast.fold_range (r, type, op1, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3313,7 +3337,13 @@
+ 			  const irange &lhs, const irange &op2,
+ 			  relation_trio rel) const
+ {
+-  return m_cast.op1_range (r, type, lhs, op2, rel);
++  if (lhs.undefined_p ())
++    return false;
++  unsigned op1_prec = TYPE_PRECISION (type);
++  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
++  if (lhs_prec >= op1_prec)
++    return m_cast.op1_range (r, type, lhs, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3321,7 +3351,13 @@
+ 			  const prange &lhs, const prange &op2,
+ 			  relation_trio rel) const
+ {
+-  return m_cast.op1_range (r, type, lhs, op2, rel);
++  if (lhs.undefined_p ())
++    return false;
++  unsigned op1_prec = TYPE_PRECISION (type);
++  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
++  if (lhs_prec >= op1_prec)
++    return m_cast.op1_range (r, type, lhs, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3329,7 +3365,13 @@
+ 			  const prange &lhs, const irange &op2,
+ 			  relation_trio rel) const
+ {
+-  return m_cast.op1_range (r, type, lhs, op2, rel);
++  if (lhs.undefined_p ())
++    return false;
++  unsigned op1_prec = TYPE_PRECISION (type);
++  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
++  if (lhs_prec >= op1_prec)
++    return m_cast.op1_range (r, type, lhs, op2, rel);
++  return false;
+ }
+ 
+ bool
+@@ -3337,14 +3379,25 @@
+ 			  const irange &lhs, const prange &op2,
+ 			  relation_trio rel) const
+ {
+-  return m_cast.op1_range (r, type, lhs, op2, rel);
++  if (lhs.undefined_p ())
++    return false;
++  unsigned op1_prec = TYPE_PRECISION (type);
++  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
++  if (lhs_prec >= op1_prec)
++    return m_cast.op1_range (r, type, lhs, op2, rel);
++  return false;
+ }
+ 
+ void
+ operator_view::update_bitmask (irange &r, const irange &lh,
+ 			       const irange &rh) const
+ {
+-  m_cast.update_bitmask (r, lh, rh);
++  if (r.undefined_p () || lh.undefined_p ())
++    return;
++  unsigned r_prec = TYPE_PRECISION (r.type ());
++  unsigned lh_prec = TYPE_PRECISION (lh.type ());
++  if (r_prec <= lh_prec || TREE_CODE (lh.type ()) == BOOLEAN_TYPE)
++    m_cast.update_bitmask (r, lh, rh);
+ }
+ 
+ 
+--- a/gcc/range-op-float.cc
++++ b/gcc/range-op-float.cc
+@@ -2222,11 +2222,29 @@
+ 
+ static bool
+ float_binary_op_range_finish (bool ret, frange &r, tree type,
+-			      const frange &lhs, bool div_op2 = false)
++			      const frange &lhs, const frange &other,
++			      bool mult_div = false, bool div_op2 = false)
+ {
+   if (!ret)
+     return false;
+ 
++  // If lhs may be NAN, it may be the other operand that makes it NAN: when
++  // that one is NAN itself, and for INF - INF, 0 * INF, 0 / 0 and INF / INF.
++  // Then this operand can be anything, also outside of the range that the
++  // reverse operation gives for the numbers in lhs (PR 128887, PR 129342).
++  if (lhs.maybe_isnan ()
++      && !other.undefined_p ()
++      && (other.maybe_isnan ()
++	  || real_isinf (&other.lower_bound ())
++	  || real_isinf (&other.upper_bound ())
++	  || (mult_div
++	      && real_compare (LE_EXPR, &other.lower_bound (), &dconst0)
++	      && real_compare (GE_EXPR, &other.upper_bound (), &dconst0))))
++    {
++      r.set_varying (type);
++      return true;
++    }
++
+   // If we get a known NAN from reverse op, it means either that
+   // the other operand was known NAN (in that case we know nothing),
+   // or the reverse operation introduced a known NAN.
+@@ -2365,7 +2383,7 @@
+    So, for op1_range/op2_range extend the lhs range by 1ulp (or 0.5ulp)
+    in each direction.  See PR109008 for more details.  */
+ 
+-static frange
++frange
+ float_widen_lhs_range (tree type, const frange &lhs)
+ {
+   frange ret = lhs;
+@@ -2439,7 +2457,7 @@
+     return false;
+   frange wlhs = float_widen_lhs_range (type, lhs);
+   return float_binary_op_range_finish (minus.fold_range (r, type, wlhs, op2),
+-				       r, type, wlhs);
++				       r, type, wlhs, op2);
+ }
+ 
+ bool
+@@ -2498,7 +2516,7 @@
+   frange wlhs = float_widen_lhs_range (type, lhs);
+   return float_binary_op_range_finish (
+ 	      range_op_handler (PLUS_EXPR).fold_range (r, type, wlhs, op2),
+-	      r, type, wlhs);
++	      r, type, wlhs, op2);
+ }
+ 
+ bool
+@@ -2510,7 +2528,7 @@
+     return false;
+   frange wlhs = float_widen_lhs_range (type, lhs);
+   return float_binary_op_range_finish (fold_range (r, type, op1, wlhs),
+-				       r, type, wlhs);
++				       r, type, wlhs, op1);
+ }
+ 
+ void
+@@ -2589,7 +2607,7 @@
+   if (ret == false)
+     return false;
+   if (wlhs.known_isnan () || op2.known_isnan () || op2.undefined_p ())
+-    return float_binary_op_range_finish (ret, r, type, wlhs);
++    return float_binary_op_range_finish (ret, r, type, wlhs, op2, true);
+   const REAL_VALUE_TYPE &lhs_lb = wlhs.lower_bound ();
+   const REAL_VALUE_TYPE &lhs_ub = wlhs.upper_bound ();
+   const REAL_VALUE_TYPE &op2_lb = op2.lower_bound ();
+@@ -2610,7 +2628,7 @@
+   // or if lhs must be zero and op2 doesn't include zero, it would be
+   // UNDEFINED, while rdiv.fold_range computes a zero or singleton INF
+   // range.  Those are supersets of UNDEFINED, so let's keep that way.
+-  return float_binary_op_range_finish (ret, r, type, wlhs);
++  return float_binary_op_range_finish (ret, r, type, wlhs, op2, true);
+ }
+ 
+ bool
+@@ -2754,7 +2772,7 @@
+     if (!ret)
+       return ret;
+     if (wlhs.known_isnan () || op2.known_isnan () || op2.undefined_p ())
+-      return float_binary_op_range_finish (ret, r, type, wlhs);
++      return float_binary_op_range_finish (ret, r, type, wlhs, op2, true);
+     const REAL_VALUE_TYPE &lhs_lb = wlhs.lower_bound ();
+     const REAL_VALUE_TYPE &lhs_ub = wlhs.upper_bound ();
+     const REAL_VALUE_TYPE &op2_lb = op2.lower_bound ();
+@@ -2772,7 +2790,7 @@
+ 	zero_to_inf_range (lb, ub, signbit_known);
+ 	r.set (type, lb, ub);
+       }
+-    return float_binary_op_range_finish (ret, r, type, wlhs);
++    return float_binary_op_range_finish (ret, r, type, wlhs, op2, true);
+   }
+   virtual bool op2_range (frange &r, tree type,
+ 			  const frange &lhs,
+@@ -2786,7 +2804,7 @@
+     if (!ret)
+       return ret;
+     if (wlhs.known_isnan () || op1.known_isnan () || op1.undefined_p ())
+-      return float_binary_op_range_finish (ret, r, type, wlhs, true);
++      return float_binary_op_range_finish (ret, r, type, wlhs, op1, true, true);
+     const REAL_VALUE_TYPE &lhs_lb = wlhs.lower_bound ();
+     const REAL_VALUE_TYPE &lhs_ub = wlhs.upper_bound ();
+     const REAL_VALUE_TYPE &op1_lb = op1.lower_bound ();
+@@ -2803,7 +2821,7 @@
+ 	zero_to_inf_range (lb, ub, signbit_known);
+ 	r.set (type, lb, ub);
+       }
+-    return float_binary_op_range_finish (ret, r, type, wlhs, true);
++    return float_binary_op_range_finish (ret, r, type, wlhs, op1, true, true);
+   }
+ private:
+   void rv_fold (frange &r, tree type,
+@@ -3022,7 +3040,7 @@
+   auto save_flag_rounding_math = flag_rounding_math;
+   flag_rounding_math = rm;
+   bool ret = float_binary_op_range_finish (fold_range (r, type, wlhs, op2),
+-					   r, type, lhs);
++					   r, type, lhs, frange ());
+   flag_rounding_math = save_flag_rounding_math;
+   return ret;
+ }
+@@ -3139,7 +3157,6 @@
+ 	frange_nextafter (mode, ub, dconstinf);
+     }
+   r.set (type, lb, ub, nan_state (false));
+-  frange_drop_infs (r, type);
+   if (r.undefined_p ())
+     r.set_varying (type);
+   return true;
+--- a/gcc/simplify-rtx.cc
++++ b/gcc/simplify-rtx.cc
+@@ -712,13 +712,14 @@
+       rtx shift_op = XEXP (XEXP (op, 0), 1);
+       rtx mask_op = XEXP (op, 1);
+       unsigned HOST_WIDE_INT shift = UINTVAL (shift_op);
+-      unsigned HOST_WIDE_INT mask = UINTVAL (mask_op);
++      unsigned HOST_WIDE_INT mask
++	= UINTVAL (mask_op) & GET_MODE_MASK (op_mode);
+ 
+       if (shift < precision
+-	  /* If doing this transform works for an X with all bits set,
+-	     it works for any X.  */
+-	  && ((GET_MODE_MASK (mode) >> shift) & mask)
+-	     == ((GET_MODE_MASK (op_mode) >> shift) & mask)
++	  && HWI_COMPUTABLE_MODE_P (mode)
++	  /* Every bit selected by the mask must be produced by the narrowed
++	     shift, not by bits of X above the truncated mode.  */
++	  && (mask & ~(GET_MODE_MASK (mode) >> shift)) == 0
+ 	  && (op0 = simplify_gen_unary (TRUNCATE, mode, op0, op_mode))
+ 	  && (op0 = simplify_gen_binary (LSHIFTRT, mode, op0, shift_op)))
+ 	{
+@@ -3222,9 +3223,8 @@
+ 	      rhs = XEXP (rhs, 0);
+ 	    }
+ 
+-	  /* Keep PLUS of 2 volatile memory references.  */
+-	  if (rtx_equal_p (lhs, rhs)
+-	      && (!MEM_P (lhs) || !MEM_VOLATILE_P (lhs)))
++	  /* Don't merge operands that have side effects.  */
++	  if (rtx_equal_p (lhs, rhs) && !side_effects_p (lhs))
+ 	    {
+ 	      rtx orig = gen_rtx_PLUS (int_mode, op0, op1);
+ 	      rtx coeff;
+@@ -3270,7 +3270,8 @@
+ 		       && rtx_equal_p (XEXP (op1, 0), op0))
+ 		rhs = XEXP (XEXP (op1, 1), 0);
+ 	    }
+-	  if (lhs != op0 || rhs != op1)
++	  if ((lhs != op0 && !side_effects_p (op1))
++	      || (rhs != op1 && !side_effects_p (op0)))
+ 	    return simplify_gen_binary (MULT, int_mode, lhs, rhs);
+ 	}
+ 
+@@ -3446,7 +3447,7 @@
+ 	      rhs = XEXP (rhs, 0);
+ 	    }
+ 
+-	  if (rtx_equal_p (lhs, rhs))
++	  if (rtx_equal_p (lhs, rhs) && !side_effects_p (lhs))
+ 	    {
+ 	      rtx orig = gen_rtx_MINUS (int_mode, op0, op1);
+ 	      rtx coeff;
+@@ -3476,7 +3477,7 @@
+ 		       && rtx_equal_p (XEXP (op0, 0), op1))
+ 		lhs = XEXP (XEXP (op0, 1), 0);
+ 	    }
+-	  if (lhs != op0)
++	  if (lhs != op0 && !side_effects_p (op1))
+ 	    return simplify_gen_binary (MULT, int_mode, lhs, op1);
+ 	}
+ 
+@@ -3753,7 +3754,8 @@
+ 	  && XEXP (op0, 1) == CONST1_RTX (mode)
+ 	  && XEXP (op1, 1) == CONST0_RTX (mode)
+ 	  /* Verify bit position. */
+-	  && CONST_INT_P (XEXP (XEXP (op0, 0), 1)))
++	  && CONST_INT_P (XEXP (XEXP (op0, 0), 1))
++	  && CONST_INT_P (XEXP (XEXP (op1, 0), 1)))
+ 	{
+ 	  unsigned HOST_WIDE_INT bitpos1 = INTVAL (XEXP (XEXP (op0, 0), 1));
+ 	  unsigned HOST_WIDE_INT mask
+@@ -4228,6 +4230,8 @@
+ 		  && subreg_lowpart_p (op0)
+ 		  && !paradoxical_subreg_p (op0)
+ 		  && GET_CODE (XEXP (op0, 0)) == LSHIFTRT
++		  /* A vector shift is per element, not in MODE.  */
++		  && SCALAR_INT_MODE_P (GET_MODE (XEXP (op0, 0)))
+ 		  /* simplify_subreg asserts the object being accessed is not
+ 		     VOIDmode or BLKmode.  We may have a REG_EQUAL note which
+ 		     is not simplified and the source operand is a constant,
+@@ -7441,9 +7445,78 @@
+       if (CONST_INT_P (op0))
+ 	return op0 != const0_rtx ? op1 : op2;
+ 
+-      /* Convert c ? a : a into "a".  */
++      /* Convert c ? a : a into "a".  Beware that two rtx_equal_p MEMs can
++	 still carry different memory attributes, in particular incompatible
++	 alias sets; returning one of them would narrow the aliasing of the
++	 result to that operand's, which is unsound (PR125683).  When the
++	 attributes differ, fold to a copy that keeps only what both operands
++	 guarantee, like merge_memattrs does when cross-jumping commons two
++	 memory references.  */
+       if (rtx_equal_p (op1, op2) && ! side_effects_p (op0))
+-	return op1;
++	{
++	  if (op1 == op2
++	      || !MEM_P (op1)
++	      || (mem_attrs_eq_p (get_mem_attrs (op1), get_mem_attrs (op2))
++		  && MEM_READONLY_P (op1) == MEM_READONLY_P (op2)
++		  && MEM_NOTRAP_P (op1) == MEM_NOTRAP_P (op2)
++		  && MEM_POINTER (op1) == MEM_POINTER (op2)))
++	    return op1;
++
++	  /* For BLKmode the size in MEM_ATTRS describes the access itself,
++	     so it cannot be dropped.  Volatility is not merged either: it
++	     constrains when the access happens rather than describing the
++	     memory, so unlike the flags below it cannot be weakened to what
++	     both operands allow.  Dropping it would lose a required access;
++	     merge_memattrs and noce_try_cmove_arith instead set it, which is
++	     sound but claims more than either operand did.  Those two have to
++	     put something on a reference they are already committed to, while
++	     this fold is free to do nothing, and if-conversion never reaches
++	     it with a volatile operand in any case: side_effects_p is true
++	     for one, so noce_operand_ok rejects it.  Decline the fold.  */
++	  if (GET_MODE (op1) != BLKmode
++	      && MEM_VOLATILE_P (op1) == MEM_VOLATILE_P (op2))
++	    {
++	      rtx mem = shallow_copy_rtx (op1);
++
++	      if (MEM_ALIAS_SET (op1) != MEM_ALIAS_SET (op2))
++		set_mem_alias_set (mem, 0);
++
++	      if (!mem_expr_equal_p (MEM_EXPR (op1), MEM_EXPR (op2)))
++		{
++		  set_mem_expr (mem, NULL_TREE);
++		  clear_mem_offset (mem);
++		}
++	      else if (MEM_OFFSET_KNOWN_P (op1) != MEM_OFFSET_KNOWN_P (op2)
++		       || (MEM_OFFSET_KNOWN_P (op1)
++			   && maybe_ne (MEM_OFFSET (op1), MEM_OFFSET (op2))))
++		clear_mem_offset (mem);
++
++	      /* Unlike merge_memattrs, which fixes up two references that
++		 both stay in the stream, this returns a single reference
++		 that stands in for either arm, so keep the size only when
++		 both agree rather than taking the larger one.  */
++	      if (!MEM_SIZE_KNOWN_P (op1) || !MEM_SIZE_KNOWN_P (op2)
++		  || maybe_ne (MEM_SIZE (op1), MEM_SIZE (op2)))
++		clear_mem_size (mem);
++
++	      set_mem_align (mem, MIN (MEM_ALIGN (op1), MEM_ALIGN (op2)));
++
++	      /* MEM_READONLY_P, MEM_NOTRAP_P and MEM_POINTER are rtx flag
++		 bits rather than MEM_ATTRS fields, so shallow_copy_rtx has
++		 already taken them from OP1 and they need clearing by hand.
++		 Each asserts something about the reference, so the copy may
++		 only keep it when both operands do, as merge_memattrs does
++		 for the first two.  */
++	      if (MEM_READONLY_P (op1) != MEM_READONLY_P (op2))
++		MEM_READONLY_P (mem) = 0;
++	      if (MEM_NOTRAP_P (op1) != MEM_NOTRAP_P (op2))
++		MEM_NOTRAP_P (mem) = 0;
++	      if (MEM_POINTER (op1) != MEM_POINTER (op2))
++		MEM_POINTER (mem) = 0;
++
++	      return mem;
++	    }
++	}
+ 
+       /* Convert a != b ? a : b into "a".  */
+       if (GET_CODE (op0) == NE
+@@ -8644,7 +8717,9 @@
+       && known_eq (GET_MODE_NUNITS (outermode), GET_MODE_NUNITS (innermode))
+       && known_eq (GET_MODE_UNIT_SIZE (outermode),
+ 		   GET_MODE_UNIT_SIZE (innermode)))
+-    return simplify_gen_relational (GET_CODE (op), outermode, innermode,
++    /* INNERMODE is the mode of the comparison result; the comparison is
++       still done in the mode of its operands.  */
++    return simplify_gen_relational (GET_CODE (op), outermode, VOIDmode,
+ 				    XEXP (op, 0), XEXP (op, 1));
+ 
+   /* Distribute non-paradoxical subregs through logic ops in cases where
+@@ -9650,6 +9725,28 @@
+   test_vector_subregs_stepped (inner_mode);
+ }
+ 
++/* A subreg of a vector comparison is simplified to a comparison in the
++   subreg's mode.  Check that the comparison is still done in the mode of
++   its operands, not of its integer result: with floating-point operands
++   that may be NaNs, x unord x and x ord x must not fold to constants.  */
++
++static void
++test_vector_subreg_of_fp_comparison (machine_mode mode)
++{
++  machine_mode int_mode;
++  if (!HONOR_NANS (mode)
++      || !related_int_vector_mode (mode).exists (&int_mode))
++    return;
++
++  rtx reg = make_test_reg (mode);
++  rtx unord = gen_rtx_UNORDERED (int_mode, reg, reg);
++  rtx ord = gen_rtx_ORDERED (int_mode, reg, reg);
++  rtx x = simplify_subreg (mode, unord, int_mode, 0);
++  ASSERT_TRUE (x == NULL_RTX || !CONSTANT_P (x));
++  x = simplify_subreg (mode, ord, int_mode, 0);
++  ASSERT_TRUE (x == NULL_RTX || !CONSTANT_P (x));
++}
++
+ /* Verify some simplifications involving vectors.  */
+ 
+ static void
+@@ -9671,6 +9768,8 @@
+ 	      test_vector_rotate (vector_reg);
+ 	    }
+ 	  test_vec_merge (mode);
++	  if (GET_MODE_CLASS (mode) == MODE_VECTOR_FLOAT)
++	    test_vector_subreg_of_fp_comparison (mode);
+ 	}
+     }
+ }
+--- a/gcc/tree-chrec.cc
++++ b/gcc/tree-chrec.cc
+@@ -163,22 +163,22 @@
+   gcc_checking_assert (useless_type_conversion_p (type, chrec_type (poly0))
+ 		       && useless_type_conversion_p (type, chrec_type (poly1)));
+ 
+-  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d}_2,
+-     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b}_2,
++  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d*{a, +, b}_1}_2,
++     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b*{c, +, d}_1}_2,
+      {a, +, b}_x * {c, +, d}_x  ->  {a*c, +, a*d + b*c + b*d, +, 2*b*d}_x.  */
+   if (flow_loop_nested_p (loop0, loop1))
+     /* poly0 is a constant wrt. poly1.  */
+     return build_polynomial_chrec
+       (CHREC_VARIABLE (poly1),
+        chrec_fold_multiply (type, CHREC_LEFT (poly1), poly0),
+-       CHREC_RIGHT (poly1));
++       chrec_fold_multiply (type, CHREC_RIGHT (poly1), poly0));
+ 
+   if (flow_loop_nested_p (loop1, loop0))
+     /* poly1 is a constant wrt. poly0.  */
+     return build_polynomial_chrec
+       (CHREC_VARIABLE (poly0),
+        chrec_fold_multiply (type, CHREC_LEFT (poly0), poly1),
+-       CHREC_RIGHT (poly0));
++       chrec_fold_multiply (type, CHREC_RIGHT (poly0), poly1));
+ 
+   if (loop0 != loop1)
+     {
+--- a/gcc/tree-eh.cc
++++ b/gcc/tree-eh.cc
+@@ -47,6 +47,7 @@
+ #include "attribs.h"
+ #include "asan.h"
+ #include "gimplify.h"
++#include "stor-layout.h"
+ 
+ /* In some instances a tree and a gimple need to be stored in a same table,
+    i.e. in hash tables. This is a structure to do this. */
+@@ -2754,10 +2755,11 @@
+ 
+ /* Return true if EXPR can trap, as in dereferencing an invalid pointer
+    location or floating point arithmetic.  C.f. the rtl version, may_trap_p.
+-   This routine expects only GIMPLE lhs or rhs input.  */
++   This routine expects only GIMPLE lhs or rhs input.
++   LHS is true when LHS is a lhs.  */
+ 
+-bool
+-tree_could_trap_p (tree expr)
++static bool
++tree_could_trap_1 (tree expr, bool lhs)
+ {
+   enum tree_code code;
+   bool fp_operation = false;
+@@ -2813,7 +2815,7 @@
+ 
+     case ARRAY_RANGE_REF:
+       base = TREE_OPERAND (expr, 0);
+-      if (tree_could_trap_p (base))
++      if (tree_could_trap_1 (base, lhs))
+ 	return true;
+       if (TREE_THIS_NOTRAP (expr))
+ 	return false;
+@@ -2821,7 +2823,7 @@
+ 
+     case ARRAY_REF:
+       base = TREE_OPERAND (expr, 0);
+-      if (tree_could_trap_p (base))
++      if (tree_could_trap_1 (base, lhs))
+ 	return true;
+       if (TREE_THIS_NOTRAP (expr))
+ 	return false;
+@@ -2830,7 +2832,7 @@
+     case TARGET_MEM_REF:
+     case MEM_REF:
+       if (TREE_CODE (TREE_OPERAND (expr, 0)) == ADDR_EXPR
+-	  && tree_could_trap_p (TREE_OPERAND (TREE_OPERAND (expr, 0), 0)))
++	  && tree_could_trap_1 (TREE_OPERAND (TREE_OPERAND (expr, 0), 0), lhs))
+ 	return true;
+       if (TREE_THIS_NOTRAP (expr))
+ 	return false;
+@@ -2851,7 +2853,9 @@
+ 	  tree refsz = TYPE_SIZE_UNIT (TREE_TYPE (expr));
+ 	  return ref_outside_object_p (size, off, refsz);
+ 	}
+-      if (cfun
++      /* See if the base is this for C++ methods. For LHS, this can still
++	 trap.  */
++      if (!lhs && cfun
+ 	  && TREE_CODE (TREE_TYPE (cfun->decl)) == METHOD_TYPE
+ 	  && ((TREE_CODE (TREE_OPERAND (expr, 0)) == SSA_NAME
+ 	       && SSA_NAME_IS_DEFAULT_DEF (TREE_OPERAND (expr, 0))
+@@ -2864,6 +2868,14 @@
+ 	    return true;
+ 	  tree size = TYPE_SIZE_UNIT
+ 			(TYPE_METHOD_BASETYPE (TREE_TYPE (cfun->decl)));
++	  /* The object is only known to have the alignment of its type: an
++	     access that needs more can trap.  */
++	  unsigned HOST_WIDE_INT align
++	    = min_align_of_type (TYPE_METHOD_BASETYPE (TREE_TYPE (cfun->decl)));
++	  if (maybe_ne (off, 0))
++	    align = MIN (align, known_alignment (off.force_uhwi ()));
++	  if (min_align_of_type (TREE_TYPE (expr)) > align)
++	    return true;
+ 	  tree refsz = TYPE_SIZE_UNIT (TREE_TYPE (expr));
+ 	  return ref_outside_object_p (size, off, refsz);
+ 	}
+@@ -2884,10 +2896,13 @@
+       if (!t || !DECL_P (t))
+ 	return true;
+       if (DECL_WEAK (t))
+-	return tree_could_trap_p (t);
++	return tree_could_trap_1 (t, lhs);
+       return false;
+ 
+     case FUNCTION_DECL:
++      /* Functions will cause a trap if on the lhs.  */
++      if (lhs)
++	return true;
+       /* Assume that accesses to weak functions may trap, unless we know
+ 	 they are certainly defined in current TU or in some other
+ 	 LTO partition.  */
+@@ -2901,6 +2916,9 @@
+       return false;
+ 
+     case VAR_DECL:
++      /* Readonly non-local decls can cause a trap on the lhs.  */
++      if (lhs && !auto_var_p (expr) && TREE_READONLY (expr))
++	return true;
+       /* Assume that accesses to weak vars may trap, unless we know
+ 	 they are certainly defined in current TU or in some other
+ 	 LTO partition.  */
+@@ -2913,11 +2931,35 @@
+ 	}
+       return false;
+ 
++    /* Strings, constants and labels cannot be written.  */
++    case LABEL_DECL:
++    case CONST_DECL:
++    case STRING_CST:
++      return lhs;
++
+     default:
+       return false;
+     }
+ }
+ 
++/* Return true if EXPR can trap, as in dereferencing an invalid pointer
++   location or floating point arithmetic.  C.f. the rtl version, may_trap_p.
++   This routine expects only GIMPLE lhs or rhs input.  */
++
++bool
++tree_could_trap_p (tree expr)
++{
++  return tree_could_trap_1 (expr, false);
++}
++
++/* Returns true if LHS is not known not to trap as a store.  */
++
++bool
++lhs_could_trap_p (tree lhs)
++{
++  return tree_could_trap_1 (lhs, true);
++}
++
+ /* Return non-NULL if there is an integer operation with trapping overflow
+    we can rewrite into non-trapping.  Called via walk_tree from
+    rewrite_to_non_trapping_overflow.  */
+@@ -3021,7 +3063,7 @@
+     }
+ 
+   /* First check the LHS.  */
+-  if (tree_could_trap_p (gimple_assign_lhs (stmt)))
++  if (lhs_could_trap_p (gimple_assign_lhs (stmt)))
+     return true;
+ 
+   /* Check if the main expression may trap.  */
+--- a/gcc/tree-eh.h
++++ b/gcc/tree-eh.h
+@@ -38,6 +38,7 @@
+ extern bool operation_could_trap_p (enum tree_code, bool, bool, tree);
+ extern bool access_in_bounds_of_type_p (tree, poly_uint64, poly_uint64);
+ extern bool tree_could_trap_p (tree);
++extern bool lhs_could_trap_p (tree);
+ extern tree rewrite_to_non_trapping_overflow (tree);
+ extern bool stmt_could_throw_p (function *, gimple *);
+ extern bool stmt_unremovable_because_of_non_call_eh_p (function *, gimple *);
+--- a/gcc/tree-if-conv.cc
++++ b/gcc/tree-if-conv.cc
+@@ -1170,7 +1170,8 @@
+       return true;
+ 
+     case GIMPLE_SWITCH:
+-      return if_convertible_switch_p (as_a <gswitch *> (stmt));
++      /* Checked elsewhere.  */
++      return true;
+ 
+     case GIMPLE_ASSIGN:
+       return if_convertible_gimple_assign_stmt_p (stmt, refs);
+@@ -1702,7 +1703,9 @@
+     }
+ 
+   /* Checking PHIs needs to be done after stmts, as the fact whether there
+-     are any masked loads or stores affects the tests.  */
++     are any masked loads or stores affects the tests.  Also check switch
++     stmts for supported shape as that cannot be skipped for always
++     executed blocks.  */
+   for (i = 0; i < loop->num_nodes; i++)
+     {
+       basic_block bb = ifc_bbs[i];
+@@ -1711,6 +1714,9 @@
+       for (itr = gsi_start_phis (bb); !gsi_end_p (itr); gsi_next (&itr))
+ 	if (!if_convertible_phi_p (loop, bb, itr.phi ()))
+ 	  return false;
++      if (gswitch *s = safe_dyn_cast <gswitch *> (*gsi_last_bb (bb)))
++	if (!if_convertible_switch_p (s))
++	  return false;
+     }
+ 
+   if (dump_file)
+--- a/gcc/tree-predcom.cc
++++ b/gcc/tree-predcom.cc
+@@ -820,6 +820,16 @@
+   aff_combination_add (offset, &delta);
+ }
+ 
++/* Returns true if the references A and B behave the same for TBAA.  The
++   references created for a chain reuse the alias info of the chain root,
++   which can be either of A and B, so check both directions.  */
++
++static bool
++refs_tbaa_equivalent_p (tree a, tree b)
++{
++  return refs_same_for_tbaa_p (a, b) && refs_same_for_tbaa_p (b, a);
++}
++
+ /* Determines number of iterations of the innermost enclosing loop before B
+    refers to exactly the same location as A and stores it to OFF.  If A and
+    B do not have the same step, they never meet, or anything else fails,
+@@ -833,10 +843,12 @@
+   aff_tree diff, baseb, step;
+   tree typea, typeb;
+ 
+-  /* Check that both the references access the location in the same type.  */
++  /* Check that both the references access the location in the same type
++     and behave the same for TBAA.  */
+   typea = TREE_TYPE (DR_REF (a));
+   typeb = TREE_TYPE (DR_REF (b));
+-  if (!useless_type_conversion_p (typeb, typea))
++  if (!useless_type_conversion_p (typeb, typea)
++      || !refs_tbaa_equivalent_p (DR_REF (a), DR_REF (b)))
+     return false;
+ 
+   /* Check whether the base address and the step of both references is the
+@@ -1368,8 +1380,11 @@
+   aff_tree diff, base, step;
+   poly_widest_int off;
+ 
+-  /* Both REF and ROOT must be accessing the same object.  */
+-  if (!operand_equal_p (DR_BASE_ADDRESS (ref), DR_BASE_ADDRESS (root), 0))
++  /* Both REF and ROOT must be accessing the same object and behave the
++     same for TBAA, since the initializer stands in for a reference with
++     the alias info of ROOT.  */
++  if (!operand_equal_p (DR_BASE_ADDRESS (ref), DR_BASE_ADDRESS (root), 0)
++      || !refs_tbaa_equivalent_p (DR_REF (ref), DR_REF (root)))
+     return false;
+ 
+   /* The initializer is defined outside of loop, hence its address must be
+--- a/gcc/tree-ssa-address.cc
++++ b/gcc/tree-ssa-address.cc
+@@ -722,6 +722,20 @@
+      distinguish between pointer and its offset, we decide if var
+      part is the pointer based on guess.  */
+   *var_in_base = (base_hint != NULL && parts->symbol == NULL);
++
++  /* But when the variable is a number and there is a pointer next to it, the
++     pointer has to be the base.  Otherwise the alias analysis believes that
++     the object of the pointer is not used here (PR 128944).  */
++  if (*var_in_base && !POINTER_TYPE_P (TREE_TYPE (base_hint)))
++    for (i = 0; i < addr->n; i++)
++      if (addr->elts[i].coef == 1
++	  && POINTER_TYPE_P (TREE_TYPE (addr->elts[i].val))
++	  && !operand_equal_p (addr->elts[i].val, base_hint, 0))
++	{
++	  *var_in_base = false;
++	  break;
++	}
++
+   if (*var_in_base)
+     *var_in_base = move_hint_to_base (type, parts, base_hint, addr);
+   else
+--- a/gcc/tree-ssa-loop-im.cc
++++ b/gcc/tree-ssa-loop-im.cc
+@@ -3197,6 +3197,20 @@
+      https://gcc.gnu.org/pipermail/gcc-patches/2025-December/704155.html
+      For more context on TODOs above.  */
+ 
++  /* Use access alignment to rule out partial overlaps.  */
++  HOST_WIDE_INT size;
++  if (!(load_ref->mem.max_size_known_p ()
++	&& store_ref->mem.max_size_known_p ()
++	&& known_eq (load_ref->mem.max_size, load_ref->mem.size)
++	&& known_eq (store_ref->mem.max_size, store_ref->mem.size))
++      && (!load_ref->mem.size.is_constant (&size)
++	  || size <= 0
++	  || (unsigned HOST_WIDE_INT) size
++	       > get_object_alignment (gimple_assign_rhs1 (load_stmt))
++	  || (unsigned HOST_WIDE_INT) size
++	       > get_object_alignment (gimple_assign_lhs (store_stmt))))
++    return false;
++
+   /* They may alias.  Verify exact same location.  */
+   return (operand_equal_p (load_ref->mem.base, store_ref->mem.base, 0)
+ 	  && known_eq (load_ref->mem.size, store_ref->mem.size)
+@@ -3377,7 +3391,7 @@
+      tree_could_trap_p is a predicate for rvalues, so check that
+      explicitly.  */
+   base = get_base_address (ref->mem.ref);
+-  if ((tree_could_trap_p (ref->mem.ref)
++  if ((lhs_could_trap_p (ref->mem.ref)
+        || (DECL_P (base) && TREE_READONLY (base))
+        || TREE_CODE (base) == STRING_CST)
+       /* ???  We can at least use false here, allowing loads?  We
+--- a/gcc/tree-ssa-loop-niter.cc
++++ b/gcc/tree-ssa-loop-niter.cc
+@@ -2107,6 +2107,7 @@
+ 
+   tree iv_2 = gimple_cond_lhs (cond_stmt);
+   gimple *iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
++  gimple *test_phi = NULL;
+ 
+   /* If the test comes before the iv modification, then these will actually be
+      iv_1 and a phi node.  */
+@@ -2118,6 +2119,7 @@
+ 	  == SSA_NAME))
+     {
+       /* iv_2 is actually one of the inputs to the phi.  */
++      test_phi = iv_2_stmt;
+       iv_2 = gimple_phi_arg_def (iv_2_stmt, loop_latch_edge (loop)->dest_idx);
+       iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
+       modify_before_test = false;
+@@ -2141,11 +2143,13 @@
+   else
+     return false;
+ 
+-  /* Check the recurrence.  */
++  /* Check the recurrence.  A test before the modification must test the
++     PHI of the recurrence.  */
+   gimple *phi = SSA_NAME_DEF_STMT (iv_1);
+   if (gimple_code (phi) != GIMPLE_PHI
+       || (gimple_bb (phi) != loop_latch_edge (loop)->dest)
+-      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx)))
++      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx))
++      || (test_phi && phi != test_phi))
+     return false;
+ 
+   /* We found a match.  */
+@@ -2449,6 +2453,7 @@
+     }
+ 
+   gimple *iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
++  gimple *test_phi = NULL;
+ 
+   /* If the test comes before the iv modification, then these will actually be
+      iv_1 and a phi node.  */
+@@ -2460,6 +2465,7 @@
+ 	  == SSA_NAME))
+     {
+       /* iv_2 is actually one of the inputs to the phi.  */
++      test_phi = iv_2_stmt;
+       iv_2 = gimple_phi_arg_def (iv_2_stmt, loop_latch_edge (loop)->dest_idx);
+       iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
+       modify_before_test = false;
+@@ -2476,11 +2482,13 @@
+ 
+   tree iv_1 = gimple_assign_rhs1 (iv_2_stmt);
+ 
+-  /* Check the recurrence.  */
++  /* Check the recurrence.  A test before the modification must test the
++     PHI of the recurrence.  */
+   gimple *phi = SSA_NAME_DEF_STMT (iv_1);
+   if (gimple_code (phi) != GIMPLE_PHI
+       || (gimple_bb (phi) != loop_latch_edge (loop)->dest)
+-      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx)))
++      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx))
++      || (test_phi && phi != test_phi))
+     return false;
+ 
+   /* We found a match.  */
+@@ -2608,6 +2616,7 @@
+ 
+   tree iv_2 = gimple_cond_lhs (cond_stmt);
+   gimple *iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
++  gimple *test_phi = NULL;
+ 
+   /* If the test comes before the iv modification, then these will actually be
+      iv_1 and a phi node.  */
+@@ -2619,6 +2628,7 @@
+ 	  == SSA_NAME))
+     {
+       /* iv_2 is actually one of the inputs to the phi.  */
++      test_phi = iv_2_stmt;
+       iv_2 = gimple_phi_arg_def (iv_2_stmt, loop_latch_edge (loop)->dest_idx);
+       iv_2_stmt = SSA_NAME_DEF_STMT (iv_2);
+       modify_before_test = false;
+@@ -2635,11 +2645,13 @@
+ 
+   tree iv_1 = gimple_assign_rhs1 (iv_2_stmt);
+ 
+-  /* Check the recurrence.  */
++  /* Check the recurrence.  A test before the modification must test the
++     PHI of the recurrence.  */
+   gimple *phi = SSA_NAME_DEF_STMT (iv_1);
+   if (gimple_code (phi) != GIMPLE_PHI
+       || (gimple_bb (phi) != loop_latch_edge (loop)->dest)
+-      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx)))
++      || (iv_2 != gimple_phi_arg_def (phi, loop_latch_edge (loop)->dest_idx))
++      || (test_phi && phi != test_phi))
+     return false;
+ 
+   /* We found a match.  */
+--- a/gcc/tree-ssa-loop-unswitch.cc
++++ b/gcc/tree-ssa-loop-unswitch.cc
+@@ -479,6 +479,16 @@
+ 	  if (is_maybe_undefined (use, stmt, loop))
+ 	    return;
+ 	}
++      /* A condition that may trap must not be evaluated where the original
++	 program does not evaluate it.  Only the header of LOOP is known to
++	 execute once LOOP is entered, so require that, and do not hoist the
++	 condition out of any enclosing loop, which might not be entered.  */
++      if (gimple_could_trap_p (stmt))
++	{
++	  if (bb != loop->header)
++	    return;
++	  outer_loop = loop;
++	}
+       /* Narrow OUTER_LOOP.  */
+       if (outer_loop != loop)
+ 	FOR_EACH_SSA_TREE_OPERAND (use, stmt, iter, SSA_OP_USE)
+--- a/gcc/tree-ssa-phiopt.cc
++++ b/gcc/tree-ssa-phiopt.cc
+@@ -1941,7 +1941,7 @@
+ 
+       if (!TYPE_UNSIGNED (ty2) || !INTEGRAL_TYPE_P (ty2))
+ 	return false;
+-      if (TYPE_PRECISION (ty2) != 8 || TYPE_PRECISION (ty1) < 8)
++      if (TYPE_PRECISION (ty2) != 8 || TYPE_PRECISION (ty1) != 8)
+ 	return false;
+       if (SSA_NAME_OCCURS_IN_ABNORMAL_PHI (orig_use_lhs))
+ 	return false;
+@@ -2159,15 +2159,9 @@
+ 	 must be different for non-swapped operands and same for swapped
+ 	 operands.  */
+       if ((lhs2 == lhs1)
+-	  ^ (HONOR_NANS (TREE_TYPE (lhs1))
+-	     ? ((cmp2 == LT_EXPR || cmp2 == LE_EXPR)
+-		!= (cmp1 == LT_EXPR || cmp1 == LE_EXPR))
+-	     : (((cond2_phi_edge->flags
+-		  & ((cmp2 == LT_EXPR || cmp2 == LE_EXPR)
+-		     ? EDGE_TRUE_VALUE : EDGE_FALSE_VALUE)) != 0)
+-		!= ((e1->flags
+-		     & ((cmp1 == LT_EXPR || cmp1 == LE_EXPR)
+-			 ? EDGE_TRUE_VALUE : EDGE_FALSE_VALUE)) != 0))))
++	  ^ ((cmp2 == LT_EXPR || cmp2 == LE_EXPR)
++	     != (cmp1 == LT_EXPR || cmp1 == LE_EXPR))
++	  ^ ((cond2_phi_edge->flags & EDGE_FALSE_VALUE) != 0))
+ 	return false;
+       if (!single_pred_p (cond2_bb) || !cond_only_block_p (cond2_bb))
+ 	return false;
+@@ -3038,7 +3032,7 @@
+ 	 always safely move down the store.  */
+       tree base;
+       if (ref_can_have_store_data_races (lhs)
+-	  || tree_could_trap_p (lhs)
++	  || lhs_could_trap_p (lhs)
+ 	  /* tree_could_trap_p is a predicate for rvalues, so check
+ 	     for readonly memory explicitly.  */
+ 	  || ((base = get_base_address (lhs))
+@@ -3071,6 +3065,32 @@
+ 		     build_fold_addr_expr (*basep),
+ 		     build_zero_cst (ptr_type_node));
+ 
++  /* The memory can hold any value when the store is not done, for example in
++     a union, and a type like _Bool cannot hold them all.  Copy the bits in an
++     integer type of the same size (PR 127645).  */
++  tree type = TREE_TYPE (lhs);
++  if (INTEGRAL_TYPE_P (type)
++      && SCALAR_INT_MODE_P (TYPE_MODE (type))
++      && !type_has_mode_precision_p (type)
++      && TREE_CODE (lhs) != BIT_FIELD_REF
++      && (TREE_CODE (lhs) != COMPONENT_REF
++	  || !DECL_BIT_FIELD (TREE_OPERAND (lhs, 1))))
++    {
++      unsigned bits = GET_MODE_BITSIZE (SCALAR_INT_TYPE_MODE (type));
++      type = build_nonstandard_integer_type (bits, TYPE_UNSIGNED (type));
++      lhs = build1 (VIEW_CONVERT_EXPR, type, lhs);
++      if (TREE_CODE (rhs) == INTEGER_CST)
++	rhs = fold_convert (type, rhs);
++      else
++	{
++	  tree new_rhs = make_temp_ssa_name (type, NULL, "cstore");
++	  gimple *conv = gimple_build_assign (new_rhs, NOP_EXPR, rhs);
++	  gimple_set_location (conv, locus);
++	  gsi_insert_on_edge (e0, conv);
++	  rhs = new_rhs;
++	}
++    }
++
+   /* 2) Insert a load from the memory of the store to the temporary
+         on the edge which did not contain the store.  */
+   name = make_temp_ssa_name (TREE_TYPE (lhs), NULL, "cstore");
+--- a/gcc/tree-ssa-phiprop.cc
++++ b/gcc/tree-ssa-phiprop.cc
+@@ -91,6 +91,38 @@
+    dominated basic-blocks.  */
+ 
+ 
++static bool
++check_load_types_trap (tree decl, tree ptr)
++{
++  gimple *use_stmt;
++  imm_use_iterator ui;
++  if (!DECL_P (decl))
++    return true;
++  tree decl_size = DECL_SIZE_UNIT (decl);
++  if (!decl_size || !poly_int_tree_p (decl_size))
++    return true;
++  FOR_EACH_IMM_USE_STMT (use_stmt, ui, ptr)
++    {
++      // Skip over uses that won't be considered.
++      if (!(is_gimple_assign (use_stmt)
++	    && gimple_assign_rhs_code (use_stmt) == MEM_REF
++	    && TREE_OPERAND (gimple_assign_rhs1 (use_stmt), 0) == ptr
++	    && integer_zerop (TREE_OPERAND (gimple_assign_rhs1 (use_stmt), 1))
++	    && !stmt_can_throw_internal (cfun, use_stmt)
++	    && !gimple_has_volatile_ops (use_stmt)))
++	continue;
++      tree type = TREE_TYPE (gimple_assign_lhs (use_stmt));
++      if (!is_gimple_reg_type (type))
++	return true;
++      tree type_size = TYPE_SIZE_UNIT (type);
++      if (!type_size || !poly_int_tree_p (type_size))
++	return true;
++      if (maybe_gt (wi::to_poly_offset (type_size), wi::to_poly_offset (decl_size)))
++	return true;
++    }
++  return false;
++}
++
+ /* Structure to keep track of the value of a dereferenced PHI result
+    and the virtual operand used for that dereference.  */
+ 
+@@ -273,6 +305,7 @@
+ 
+   tree up_vuse = NULL_TREE;
+   bool canpossible_trap = false;
++
+   /* Check if we can "cheaply" dereference all phi arguments.  */
+   FOR_EACH_PHI_ARG (arg_p, phi, i, SSA_OP_USE)
+     {
+@@ -294,7 +327,11 @@
+ 	{
+ 	  tree decl = TREE_OPERAND (arg, 0);
+ 	  if (!canpossible_trap)
+-	    canpossible_trap = tree_could_trap_p (decl);
++	    {
++	      canpossible_trap = tree_could_trap_p (decl);
++	      if (!canpossible_trap)
++		canpossible_trap = check_load_types_trap (decl, ptr);
++	    }
+ 	}
+       /* When we have an SSA name see if we previously encountered a
+ 	 dereference of it.  */
+--- a/gcc/tree-ssa-pre.cc
++++ b/gcc/tree-ssa-pre.cc
+@@ -540,9 +540,10 @@
+ static bool bitmap_set_contains_value (bitmap_set_t, unsigned int);
+ static void bitmap_insert_into_set (bitmap_set_t, pre_expr);
+ static bitmap_set_t bitmap_set_new (void);
+-static tree create_expression_by_pieces (basic_block, pre_expr, gimple_seq *,
+-					 tree);
+-static tree find_or_generate_expression (basic_block, tree, gimple_seq *);
++static tree create_expression_by_pieces (basic_block, bitmap, pre_expr,
++					 gimple_seq *, tree);
++static tree find_or_generate_expression (basic_block, bitmap, tree,
++					 gimple_seq *);
+ static unsigned int get_expr_value_id (pre_expr);
+ 
+ /* We can add and remove elements and entries to and from sets
+@@ -1476,7 +1477,7 @@
+    them to be usable without finding leaders).  */
+ 
+ static tree
+-get_representative_for (const pre_expr e, basic_block b = NULL)
++get_representative_for (const pre_expr e, basic_block b)
+ {
+   tree name, valnum = NULL_TREE;
+   unsigned int value_id = get_expr_value_id (e);
+@@ -1508,7 +1509,8 @@
+ 		   is available in B.  */
+ 		if (! b
+ 		    || gimple_nop_p (def)
+-		    || dominated_by_p (CDI_DOMINATORS, b, gimple_bb (def)))
++		    || (gimple_bb (def)
++			&& dominated_by_p (CDI_DOMINATORS, b, gimple_bb (def))))
+ 		  return name;
+ 	      }
+ 	    else if (rep->kind == CONSTANT)
+@@ -1703,7 +1705,7 @@
+ 		opresult = phi_translate (dest, leader, set1, set2, e);
+ 		if (opresult)
+ 		  {
+-		    tree name = get_representative_for (opresult);
++		    tree name = get_representative_for (opresult, pred);
+ 		    changed |= name != op[n];
+ 		    op[n] = name;
+ 		  }
+@@ -2723,7 +2725,8 @@
+ /* The actual worker for create_component_ref_by_pieces.  */
+ 
+ static tree
+-create_component_ref_by_pieces_1 (basic_block block, vn_reference_t ref,
++create_component_ref_by_pieces_1 (basic_block block, bitmap valid_exprs,
++				  vn_reference_t ref,
+ 				  unsigned int *operand, gimple_seq *stmts)
+ {
+   vn_reference_op_t currop = &ref->operands[*operand];
+@@ -2736,8 +2739,8 @@
+ 
+     case MEM_REF:
+       {
+-	tree baseop = create_component_ref_by_pieces_1 (block, ref, operand,
+-							stmts);
++	tree baseop = create_component_ref_by_pieces_1 (block, valid_exprs,
++							ref, operand, stmts);
+ 	if (!baseop)
+ 	  return NULL_TREE;
+ 	tree offset = currop->op0;
+@@ -2765,19 +2768,21 @@
+       {
+ 	tree genop0 = NULL_TREE, genop1 = NULL_TREE;
+ 	vn_reference_op_t nextop = &ref->operands[(*operand)++];
+-	tree baseop = create_component_ref_by_pieces_1 (block, ref, operand,
+-							stmts);
++	tree baseop = create_component_ref_by_pieces_1 (block, valid_exprs,
++							ref, operand, stmts);
+ 	if (!baseop)
+ 	  return NULL_TREE;
+ 	if (currop->op0)
+ 	  {
+-	    genop0 = find_or_generate_expression (block, currop->op0, stmts);
++	    genop0 = find_or_generate_expression (block, valid_exprs,
++						  currop->op0, stmts);
+ 	    if (!genop0)
+ 	      return NULL_TREE;
+ 	  }
+ 	if (nextop->op0)
+ 	  {
+-	    genop1 = find_or_generate_expression (block, nextop->op0, stmts);
++	    genop1 = find_or_generate_expression (block, valid_exprs,
++						  nextop->op0, stmts);
+ 	    if (!genop1)
+ 	      return NULL_TREE;
+ 	  }
+@@ -2800,8 +2805,8 @@
+     case IMAGPART_EXPR:
+     case VIEW_CONVERT_EXPR:
+       {
+-	tree genop0 = create_component_ref_by_pieces_1 (block, ref, operand,
+-							stmts);
++	tree genop0 = create_component_ref_by_pieces_1 (block, valid_exprs,
++							ref, operand, stmts);
+ 	if (!genop0)
+ 	  return NULL_TREE;
+ 	return build1 (currop->opcode, currop->type, genop0);
+@@ -2809,11 +2814,12 @@
+ 
+     case WITH_SIZE_EXPR:
+       {
+-	tree genop0 = create_component_ref_by_pieces_1 (block, ref, operand,
+-							stmts);
++	tree genop0 = create_component_ref_by_pieces_1 (block, valid_exprs,
++							ref, operand, stmts);
+ 	if (!genop0)
+ 	  return NULL_TREE;
+-	tree genop1 = find_or_generate_expression (block, currop->op0, stmts);
++	tree genop1 = find_or_generate_expression (block, valid_exprs,
++						   currop->op0, stmts);
+ 	if (!genop1)
+ 	  return NULL_TREE;
+ 	return build2 (currop->opcode, currop->type, genop0, genop1);
+@@ -2821,8 +2827,8 @@
+ 
+     case BIT_FIELD_REF:
+       {
+-	tree genop0 = create_component_ref_by_pieces_1 (block, ref, operand,
+-							stmts);
++	tree genop0 = create_component_ref_by_pieces_1 (block, valid_exprs,
++							ref, operand, stmts);
+ 	if (!genop0)
+ 	  return NULL_TREE;
+ 	tree op1 = currop->op0;
+@@ -2842,11 +2848,12 @@
+ 	tree genop1 = currop->op0;
+ 	tree genop2 = currop->op1;
+ 	tree genop3 = currop->op2;
+-	genop0 = create_component_ref_by_pieces_1 (block, ref, operand,
+-						   stmts);
++	genop0 = create_component_ref_by_pieces_1 (block, valid_exprs, ref,
++						   operand, stmts);
+ 	if (!genop0)
+ 	  return NULL_TREE;
+-	genop1 = find_or_generate_expression (block, genop1, stmts);
++	genop1 = find_or_generate_expression (block, valid_exprs, genop1,
++					      stmts);
+ 	if (!genop1)
+ 	  return NULL_TREE;
+ 	if (genop2)
+@@ -2859,7 +2866,8 @@
+ 	      genop2 = NULL_TREE;
+ 	    else
+ 	      {
+-		genop2 = find_or_generate_expression (block, genop2, stmts);
++		genop2 = find_or_generate_expression (block, valid_exprs,
++						      genop2, stmts);
+ 		if (!genop2)
+ 		  return NULL_TREE;
+ 	      }
+@@ -2883,7 +2891,8 @@
+ 	      genop3 = NULL_TREE;
+ 	    else
+ 	      {
+-		genop3 = find_or_generate_expression (block, genop3, stmts);
++		genop3 = find_or_generate_expression (block, valid_exprs,
++						      genop3, stmts);
+ 		if (!genop3)
+ 		  return NULL_TREE;
+ 	      }
+@@ -2896,14 +2905,16 @@
+ 	tree op0;
+ 	tree op1;
+ 	tree genop2 = currop->op1;
+-	op0 = create_component_ref_by_pieces_1 (block, ref, operand, stmts);
++	op0 = create_component_ref_by_pieces_1 (block, valid_exprs,
++						ref, operand, stmts);
+ 	if (!op0)
+ 	  return NULL_TREE;
+ 	/* op1 should be a FIELD_DECL, which are represented by themselves.  */
+ 	op1 = currop->op0;
+ 	if (genop2)
+ 	  {
+-	    genop2 = find_or_generate_expression (block, genop2, stmts);
++	    genop2 = find_or_generate_expression (block, valid_exprs,
++						  genop2, stmts);
+ 	    if (!genop2)
+ 	      return NULL_TREE;
+ 	  }
+@@ -2912,7 +2923,8 @@
+ 
+     case SSA_NAME:
+       {
+-	genop = find_or_generate_expression (block, currop->op0, stmts);
++	genop = find_or_generate_expression (block, valid_exprs,
++					     currop->op0, stmts);
+ 	return genop;
+       }
+     case STRING_CST:
+@@ -2947,21 +2959,23 @@
+    are doing.  */
+ 
+ static tree
+-create_component_ref_by_pieces (basic_block block, vn_reference_t ref,
+-				gimple_seq *stmts)
++create_component_ref_by_pieces (basic_block block, bitmap valid_exprs,
++				vn_reference_t ref, gimple_seq *stmts)
+ {
+   unsigned int op = 0;
+-  return create_component_ref_by_pieces_1 (block, ref, &op, stmts);
++  return create_component_ref_by_pieces_1 (block, valid_exprs, ref, &op, stmts);
+ }
+ 
+ /* Find a simple leader for an expression, or generate one using
+-   create_expression_by_pieces from a NARY expression for the value.
++   create_expression_by_pieces from a NARY expression in VALID_EXPRS
++   (or any, if that is NULL) for the value.
+    BLOCK is the basic_block we are looking for leaders in.
+    OP is the tree expression to find a leader for or generate.
+    Returns the leader or NULL_TREE on failure.  */
+ 
+ static tree
+-find_or_generate_expression (basic_block block, tree op, gimple_seq *stmts)
++find_or_generate_expression (basic_block block, bitmap valid_exprs,
++			     tree op, gimple_seq *stmts)
+ {
+   /* Constants are always leaders.  */
+   if (is_gimple_min_invariant (op))
+@@ -3005,8 +3019,12 @@
+ 	   places.  We can insert NARYs which eventually re-materializes
+ 	   its operand values.  */
+ 	if (temp->kind == NARY)
+-	  return create_expression_by_pieces (block, temp, stmts,
+-					      TREE_TYPE (op));
++	  {
++	    if (valid_exprs && !bitmap_bit_p (valid_exprs, i))
++	      continue;
++	    return create_expression_by_pieces (block, valid_exprs, temp,
++						stmts, TREE_TYPE (op));
++	  }
+       }
+ 
+   /* Defer.  */
+@@ -3030,8 +3048,8 @@
+    ones).  */
+ 
+ static tree
+-create_expression_by_pieces (basic_block block, pre_expr expr,
+-			     gimple_seq *stmts, tree type)
++create_expression_by_pieces (basic_block block, bitmap valid_exprs,
++			     pre_expr expr, gimple_seq *stmts, tree type)
+ {
+   tree name;
+   tree folded;
+@@ -3071,21 +3089,24 @@
+ 	  tree fn = NULL_TREE;
+ 	  if (currop->op0)
+ 	    {
+-	      fn = find_or_generate_expression (block, currop->op0, stmts);
++	      fn = find_or_generate_expression (block, valid_exprs,
++						currop->op0, stmts);
+ 	      if (!fn)
+ 		return NULL_TREE;
+ 	    }
+ 	  if (currop->op1)
+ 	    {
+-	      sc = find_or_generate_expression (block, currop->op1, stmts);
++	      sc = find_or_generate_expression (block, valid_exprs,
++						currop->op1, stmts);
+ 	      if (!sc)
+ 		return NULL_TREE;
+ 	    }
+ 	  auto_vec<tree> args (ref->operands.length () - 1);
+ 	  while (operand < ref->operands.length ())
+ 	    {
+-	      tree arg = create_component_ref_by_pieces_1 (block, ref,
+-							   &operand, stmts);
++	      tree arg = create_component_ref_by_pieces_1 (block, valid_exprs,
++							   ref, &operand,
++							   stmts);
+ 	      if (!arg)
+ 		return NULL_TREE;
+ 	      args.quick_push (arg);
+@@ -3126,7 +3147,7 @@
+ 	}
+       else
+ 	{
+-	  folded = create_component_ref_by_pieces (block,
++	  folded = create_component_ref_by_pieces (block, valid_exprs,
+ 						   PRE_EXPR_REFERENCE (expr),
+ 						   stmts);
+ 	  if (!folded)
+@@ -3146,9 +3167,13 @@
+ 	unsigned i;
+ 	for (i = 0; i < nary->length; ++i)
+ 	  {
+-	    genop[i] = find_or_generate_expression (block, nary->op[i], stmts);
++	    genop[i] = find_or_generate_expression (block, valid_exprs,
++						    nary->op[i], stmts);
+ 	    if (!genop[i])
+-	      return NULL_TREE;
++	      {
++		gimple_seq_discard (forced_stmts);
++		return NULL_TREE;
++	      }
+ 	    /* Ensure genop[] is properly typed for POINTER_PLUS_EXPR.  It
+ 	       may have conversions stripped.  */
+ 	    if (nary->opcode == POINTER_PLUS_EXPR)
+@@ -3307,7 +3332,8 @@
+    NODE.  Return true if we have inserted new stuff.  */
+ 
+ static bool
+-insert_into_preds_of_block (basic_block block, unsigned int exprnum,
++insert_into_preds_of_block (basic_block block, vec<bitmap> &valid_exprs,
++			    unsigned int exprnum,
+ 			    vec<pre_expr> &avail)
+ {
+   pre_expr expr = expression_for_id (exprnum);
+@@ -3354,8 +3380,9 @@
+       tree builtexpr;
+       bprime = pred->src;
+       eprime = avail[pred->dest_idx];
+-      builtexpr = create_expression_by_pieces (bprime, eprime,
+-					       &stmts, type);
++      builtexpr = create_expression_by_pieces (bprime,
++					       valid_exprs[pred->dest_idx],
++					       eprime, &stmts, type);
+       gcc_assert (!(pred->flags & EDGE_ABNORMAL));
+       if (!gimple_seq_empty_p (stmts))
+ 	{
+@@ -3498,9 +3525,12 @@
+   bool new_stuff = false;
+   pre_expr expr;
+   auto_vec<pre_expr, 2> avail;
++  auto_vec<bitmap, 2> exprs_bitmap;
++  bool exprs_bitmap_initialized = false;
+   int i;
+ 
+   avail.safe_grow (EDGE_COUNT (block->preds), true);
++  exprs_bitmap.safe_grow_cleared (EDGE_COUNT (block->preds), true);
+ 
+   FOR_EACH_VEC_ELT (exprs, i, expr)
+     {
+@@ -3620,7 +3650,24 @@
+ 		      fprintf (dump_file, " (%04d)\n",
+ 			       get_expr_value_id (expr));
+ 		    }
+-		  if (insert_into_preds_of_block (block,
++		  if (!exprs_bitmap_initialized)
++		    {
++		      FOR_EACH_EDGE (pred, ei, block->preds)
++			{
++			  bitmap b = BITMAP_ALLOC (NULL);
++			  bitmap_tree_view (b);
++			  for (pre_expr e : exprs)
++			    {
++			      e = phi_translate (NULL, e, ANTIC_IN (block),
++						 NULL, pred);
++			      if (e)
++				bitmap_set_bit (b, get_expression_id (e));
++			    }
++			  exprs_bitmap[pred->dest_idx] = b;
++			}
++		      exprs_bitmap_initialized = true;
++		    }
++		  if (insert_into_preds_of_block (block, exprs_bitmap,
+ 						  get_expression_id (expr),
+ 						  avail))
+ 		    new_stuff = true;
+@@ -3663,6 +3710,10 @@
+ 	}
+     }
+ 
++  for (bitmap b : exprs_bitmap)
++    if (b)
++      BITMAP_FREE (b);
++
+   return new_stuff;
+ }
+ 
+@@ -3680,9 +3731,11 @@
+   bool new_stuff = false;
+   pre_expr expr;
+   auto_vec<pre_expr, 2> avail;
++  auto_vec<bitmap, 2> exprs_bitmap;
+   int i;
+ 
+   avail.safe_grow (EDGE_COUNT (block->preds), true);
++  exprs_bitmap.safe_grow_cleared (EDGE_COUNT (block->preds), true);
+ 
+   FOR_EACH_VEC_ELT (exprs, i, expr)
+     {
+@@ -3787,7 +3840,7 @@
+ 		      fprintf (dump_file, " (%04d)\n",
+ 			       get_expr_value_id (expr));
+ 		    }
+-		  if (insert_into_preds_of_block (block,
++		  if (insert_into_preds_of_block (block, exprs_bitmap,
+ 						  get_expression_id (expr),
+ 						  avail))
+ 		    new_stuff = true;
+@@ -3904,6 +3957,8 @@
+ 
+   /* Now finally construct the topological-ordered expression set.  */
+   vec<pre_expr> exprs = sorted_array_from_bitmap_set (&hoistable_set, true);
++  auto_bitmap exprs_bitmap;
++  bool exprs_bitmap_initialized = false;
+ 
+   /* If there are candidate values for hoisting, insert expressions
+      strategically to make the hoistable expressions fully redundant.  */
+@@ -3954,8 +4009,17 @@
+ 	  fprintf (dump_file, " (%04d)\n", value_id);
+ 	}
+ 
++      if (!exprs_bitmap_initialized)
++	{
++	  bitmap_tree_view (exprs_bitmap);
++	  for (pre_expr expr : exprs)
++	    bitmap_set_bit (exprs_bitmap, get_expression_id (expr));
++	  exprs_bitmap_initialized = true;
++	}
++
+       gimple_seq stmts = NULL;
+-      tree res = create_expression_by_pieces (block, expr, &stmts,
++      tree res = create_expression_by_pieces (block, exprs_bitmap,
++					      expr, &stmts,
+ 					      get_expr_type (expr));
+ 
+       /* Do not return true if expression creation ultimately
+@@ -4616,8 +4680,9 @@
+ 	     do not have a definition (yet) but are not default defs either
+ 	     assume they are fine to use.  */
+ 	  basic_block def_bb = gimple_bb (SSA_NAME_DEF_STMT (tem));
+-	  if (! def_bb
+-	      || dominated_by_p (CDI_DOMINATORS, vn_context_bb, def_bb))
++	  if (gimple_nop_p (SSA_NAME_DEF_STMT (tem))
++	      || (def_bb
++		  && dominated_by_p (CDI_DOMINATORS, vn_context_bb, def_bb)))
+ 	    return tem;
+ 	  /* ??? Now we could look for a leader.  Ideally we'd somehow
+ 	     expose RPO VN leaders and get rid of AVAIL_OUT as well...  */
+--- a/gcc/tree-ssa-sccvn.cc
++++ b/gcc/tree-ssa-sccvn.cc
+@@ -3119,7 +3119,8 @@
+ 	      unsigned char *buf = XALLOCAVEC (unsigned char, buflen);
+ 	      memset (buf, TREE_INT_CST_LOW (gimple_call_arg (def_stmt, 1)),
+ 		      buflen);
+-	      if (BYTES_BIG_ENDIAN)
++	      if (reverse_storage_order_for_component_p (vr->operands)
++		  ? !BYTES_BIG_ENDIAN : BYTES_BIG_ENDIAN)
+ 		{
+ 		  unsigned int amnt
+ 		    = (((unsigned HOST_WIDE_INT) offseti + sizei)
+@@ -3245,15 +3246,13 @@
+       tree base2;
+       poly_int64 offset2, size2, maxsize2;
+       HOST_WIDE_INT offset2i, size2i;
+-      bool reverse;
+       gcc_assert (lhs_ref_ok);
+       base2 = ao_ref_base (&lhs_ref);
+       offset2 = lhs_ref.offset;
+       size2 = lhs_ref.size;
+       maxsize2 = lhs_ref.max_size;
+-      reverse = reverse_storage_order_for_component_p (lhs);
+       if (base2
+-	  && !reverse
++	  && !reverse_storage_order_for_component_p (lhs)
+ 	  && !storage_order_barrier_p (lhs)
+ 	  && known_eq (maxsize2, size2)
+ 	  && adjust_offsets_for_equal_base_address (base, &offset,
+@@ -3401,15 +3400,13 @@
+       tree base2;
+       poly_int64 offset2, size2, maxsize2;
+       HOST_WIDE_INT offset2i, size2i, offseti;
+-      bool reverse;
+       gcc_assert (lhs_ref_ok);
+       base2 = ao_ref_base (&lhs_ref);
+       offset2 = lhs_ref.offset;
+       size2 = lhs_ref.size;
+       maxsize2 = lhs_ref.max_size;
+-      reverse = reverse_storage_order_for_component_p (lhs);
+       tree def_rhs = gimple_assign_rhs1 (def_stmt);
+-      if (!reverse
++      if (!reverse_storage_order_for_component_p (lhs)
+ 	  && !storage_order_barrier_p (lhs)
+ 	  && known_size_p (maxsize2)
+ 	  && known_eq (maxsize2, size2)
+@@ -3890,6 +3887,8 @@
+      can modify the storage order of objects (see storage_order_barrier_p).  */
+   else if (data->vn_walk_kind == VN_WALKREWRITE
+ 	   && is_gimple_reg_type (vr->type)
++	   && !reverse_storage_order_for_component_p (vr->operands)
++	   && !contains_storage_order_barrier_p (vr->operands)
+ 	   /* ???  Handle BCOPY as well.  */
+ 	   && (gimple_call_builtin_p (def_stmt, BUILT_IN_MEMCPY)
+ 	       || gimple_call_builtin_p (def_stmt, BUILT_IN_MEMCPY_CHK)
+@@ -5640,6 +5639,36 @@
+   return NULL_TREE;
+ }
+ 
++/* Return a value-number for RES_OP whose first operand is VAL, the
++   result of a value-number lookup, or NULL_TREE if VAL may not be used
++   at the statement being visited.  When VAL has a leader available in
++   the current block simplify using that, otherwise VAL is a leader
++   that does not dominate the statement being visited and using SSA
++   name info such as range information of it is not valid.  We can
++   still insert the unsimplified expression if VAL is of wrapping type
++   since that can be inserted for code hoisting without introducing
++   undefined overflow, see PR86554.  See PR128884.  */
++
++static tree
++vn_nary_build_or_lookup_avail (gimple_match_op *res_op, tree val)
++{
++  tree leader = val;
++  if (TREE_CODE (val) == SSA_NAME)
++    leader = (rpo_avail && vn_context_bb
++	      ? rpo_avail->eliminate_avail (vn_context_bb, val) : NULL_TREE);
++  if (leader)
++    {
++      res_op->ops[0] = leader;
++      return vn_nary_build_or_lookup (res_op);
++    }
++  if (TYPE_OVERFLOW_WRAPS (TREE_TYPE (val)))
++    {
++      res_op->ops[0] = val;
++      return vn_nary_build_or_lookup_1 (res_op, true, false);
++    }
++  return NULL_TREE;
++}
++
+ /* Visit a nary operator RHS, value number it, and return true if the
+    value number of LHS has changed as a result.  */
+ 
+@@ -5712,9 +5741,10 @@
+ 			  || (INTEGRAL_TYPE_P (TREE_TYPE (rhs1))
+ 			      && TYPE_OVERFLOW_UNDEFINED (TREE_TYPE (rhs1))))
+ 			{
+-			  gimple_match_op match_op (gimple_match_cond::UNCOND,
+-						    NOP_EXPR, type, ops[0]);
+-			  result = vn_nary_build_or_lookup (&match_op);
++			  /* The wider operation computes the same value, and
++			     the test above says that it can be used.  Its
++			     range may be wrong here (PR 128884).  */
++			  result = ops[0];
+ 			  if (result)
+ 			    {
+ 			      bool changed = set_ssa_val_to (lhs, result);
+@@ -5731,14 +5761,14 @@
+ 						    BIT_AND_EXPR,
+ 						    TREE_TYPE (lhs),
+ 						    ops[0], mask);
+-			  result = vn_nary_build_or_lookup (&match_op);
++			  result = vn_nary_build_or_lookup_avail (&match_op,
++								  ops[0]);
++			  /* The mask can be left out where the range of the
++			     operand is known, which is only right in this
++			     block.  Do not record it for the same conversion
++			     elsewhere (PR 129812).  */
+ 			  if (result)
+-			    {
+-			      bool changed = set_ssa_val_to (lhs, result);
+-			      if (TREE_CODE (result) == SSA_NAME)
+-				vn_nary_op_insert_stmt (stmt, result);
+-			      return changed;
+-			    }
++			    return set_ssa_val_to (lhs, result);
+ 			}
+ 		    }
+ 		}
+@@ -5856,7 +5886,11 @@
+ 		  if (result)
+ 		    {
+ 		      bool changed = set_ssa_val_to (lhs, result);
+-		      if (TREE_CODE (result) == SSA_NAME)
++		      /* With undefined overflow this is only right where the
++			 negation is done (PR 128943).  */
++		      if (TREE_CODE (result) == SSA_NAME
++			  && (!ANY_INTEGRAL_TYPE_P (type)
++			      || TYPE_OVERFLOW_WRAPS (type)))
+ 			vn_nary_op_insert_stmt (stmt, result);
+ 		      return changed;
+ 		    }
+--- a/gcc/tree-ssa-sink.cc
++++ b/gcc/tree-ssa-sink.cc
+@@ -324,6 +324,10 @@
+ 
+      We can't sink statements that have volatile operands.
+ 
++     We can't sink statements that may throw when dead exceptions must be
++     preserved, since sinking into a conditional block drops the exception
++     on the paths that bypass it.
++
+      We don't want to sink dead code, so anything with 0 immediate uses is not
+      sunk.
+ 
+@@ -335,6 +339,8 @@
+   */
+   if (stmt_ends_bb_p (stmt)
+       || gimple_has_side_effects (stmt)
++      || (!cfun->can_delete_dead_exceptions
++	  && stmt_could_throw_p (cfun, stmt))
+       || (cfun->has_local_explicit_reg_vars
+ 	  && TYPE_MODE (TREE_TYPE (gimple_get_lhs (stmt))) == BLKmode))
+     return false;
+--- a/gcc/tree-ssa-strlen.cc
++++ b/gcc/tree-ssa-strlen.cc
+@@ -1141,6 +1141,27 @@
+   return true;
+ }
+ 
++/* Return true if PTR is the address of an object of the type of the
++   field FLD, either directly or via the SSA_NAME assigned that address.
++   The address of a member has the type of the member, while a pointer to
++   the whole struct or one computed with byte arithmetic does not identify
++   a member, since a string written through it may span several members.  */
++
++static bool
++member_address_p (tree ptr, tree fld)
++{
++  if (TREE_CODE (ptr) == SSA_NAME)
++    {
++      gassign *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (ptr));
++      if (!def || gimple_assign_rhs_code (def) != ADDR_EXPR)
++	return false;
++      ptr = gimple_assign_rhs1 (def);
++    }
++  return TREE_CODE (ptr) == ADDR_EXPR
++	 && (TYPE_MAIN_VARIANT (TREE_TYPE (TREE_OPERAND (ptr, 0)))
++	     == TYPE_MAIN_VARIANT (TREE_TYPE (fld)));
++}
++
+ /* Return the maximum possible length of the string PTR that's less
+    than MAXLEN given the size of the object of subobject it points
+    to at the given STMT.  MAXLEN is the maximum length of the string
+@@ -1164,7 +1185,9 @@
+ 
+   /* Try to determine the maximum from the subobject at the offset.
+      This handles MEM [&some-struct, member-offset] that's often
+-     the result of folding COMPONENT_REF [some-struct, member].  */
++     the result of folding COMPONENT_REF [some-struct, member].  A pointer
++     to the whole struct is not narrowed, since a string written through
++     it may span several members.  */
+   tree reftype = TREE_TYPE (aref.ref);
+   if (!RECORD_OR_UNION_TYPE_P (reftype)
+       || aref.offrng[0] != aref.offrng[1]
+@@ -1173,7 +1196,7 @@
+ 
+   HOST_WIDE_INT off = aref.offrng[0].to_shwi ();
+   tree fld = field_at_offset (reftype, NULL_TREE, off);
+-  if (!fld || !DECL_SIZE_UNIT (fld))
++  if (!fld || !DECL_SIZE_UNIT (fld) || !member_address_p (ptr, fld))
+     return wide_int_to_tree (size_type_node, maxlen);
+ 
+   offset_int size = wi::to_offset (DECL_SIZE_UNIT (fld));
+@@ -1298,7 +1321,7 @@
+ 	      pdata->minlen = wide_int_to_tree (type, vr.lower_bound ());
+ 	      pdata->maxlen = wide_int_to_tree (type, vr.upper_bound ());
+ 	      offset_int max = offset_int::from (vr.upper_bound (0), SIGNED);
+-	      if (tree maxbound = get_maxbound (si->ptr, stmt, max, ptr_qry))
++	      if (tree maxbound = get_maxbound (src, stmt, max, ptr_qry))
+ 		pdata->maxbound = maxbound;
+ 	      else
+ 		pdata->maxbound = pdata->maxlen;
+--- a/gcc/tree-tailcall.cc
++++ b/gcc/tree-tailcall.cc
+@@ -1837,6 +1837,9 @@
+ 		if (base == param)
+ 		  break;
+ 	      }
++	  /* The parameter changes now, also when it is declared const.  IPA-CP
++	     believes this flag (PR 128074).  */
++	  TREE_READONLY (param) = 0;
+ 	  tree tmp = param;
+ 	  if (param2)
+ 	    {
+--- a/gcc/tree-vect-loop-manip.cc
++++ b/gcc/tree-vect-loop-manip.cc
+@@ -2444,7 +2444,7 @@
+        gsi_next (&gsi), gsi_next (&gsi1))
+     {
+       tree init_expr;
+-      tree step_expr, off;
++      tree step_expr;
+       tree type;
+       tree var, ni, ni_name;
+ 
+@@ -2480,17 +2480,19 @@
+ 
+       if (induction_type == vect_step_op_add)
+ 	{
+-	  tree stype = TREE_TYPE (step_expr);
+-	  off = fold_build2 (MULT_EXPR, stype,
+-			       fold_convert (stype, niters), step_expr);
+-
+-	  if (POINTER_TYPE_P (type))
+-	    ni = fold_build_pointer_plus (init_expr, off);
+-	  else
+-	    ni = fold_convert (type,
+-			       fold_build2 (PLUS_EXPR, stype,
+-					    fold_convert (stype, init_expr),
+-					    off));
++	  /* Use an unsigned type because we compute 'off' without
++	     accounting for 'init_expr', thus the computation might
++	     overflow.  Note we can also have FP inductions.  */
++	  tree ctype = (INTEGRAL_TYPE_P (TREE_TYPE (step_expr))
++			? unsigned_type_for (TREE_TYPE (step_expr))
++			: TREE_TYPE (step_expr));
++	  tree off = fold_build2 (MULT_EXPR, ctype,
++				  fold_convert (ctype, niters),
++				  fold_convert (ctype, step_expr));
++	  ni = fold_convert (type,
++			     fold_build2 (PLUS_EXPR, ctype,
++					  fold_convert (ctype, init_expr),
++					  off));
+ 	}
+       /* Don't bother call vect_peel_nonlinear_iv_init.  */
+       else if (induction_type == vect_step_op_neg)
+--- a/libgcc/config/m68k/fpgnulib.c
++++ b/libgcc/config/m68k/fpgnulib.c
+@@ -399,9 +399,7 @@
+    float format. */
+ #if !defined (__mcoldfire__)
+ 
+-/* Primitive extended precision floating point support.
+-
+-   We assume all numbers are normalized, don't do any rounding, etc.  */
++/* Extended precision floating point support.  */
+ 
+ /* Prototypes for the above in case we use them.  */
+ double __floatunsidf (unsigned long);
+@@ -489,6 +487,24 @@
+   return ldl.ld;
+ }
+ 
++/* Return M >> SHIFT, rounded to the nearest value, to even in the middle.  */
++static unsigned long long
++xf_shift_round (unsigned long long m, long shift)
++{
++  unsigned long long rest, half, res;
++
++  if (shift > 64)
++    return 0;
++  half = 1ULL << (shift - 1);
++  if (shift == 64)
++    return m > half;
++  res = m >> shift;
++  rest = m & (half + half - 1);
++  if (rest > half || (rest == half && (res & 1)))
++    res++;
++  return res;
++}
++
+ /* convert long double to double */
+ double
+ __truncxfdf2 (long double ld)
+@@ -496,57 +512,47 @@
+   register long exp;
+   register union double_long dl;
+   register union long_double_long ldl;
++  unsigned long long m;
+ 
+   ldl.ld = ld;
+-  /*printf ("xfdf in: %s\n", dumpxf (ld));*/
+-
++  exp = EXPX (ldl);
++  m = ((unsigned long long) ldl.l.middle << 32) | ldl.l.lower;
+   dl.l.upper = SIGNX (ldl);
+-  if ((ldl.l.upper & ~SIGNBIT) == 0 && !ldl.l.middle && !ldl.l.lower)
+-    {
+-      dl.l.lower = 0;
+-      return dl.d;
+-    }
++  dl.l.lower = 0;
+ 
+-  exp = EXPX (ldl) - EXCESSX + EXCESSD;
+-  /* Check for underflow and denormals. */
+-  if (exp <= 0)
++  if (exp == EXPXMASK)
+     {
+-      long shift = 1 - exp;
+-      if (shift > 52)
+-	{
+-	  ldl.l.middle = 0;
+-	  ldl.l.lower = 0;
+-	}
+-      else if (shift >= 32)
+-	{
+-	  ldl.l.lower = (ldl.l.middle) >> (shift - 32);
+-          ldl.l.middle = 0;
+-	}
+-      else
++      dl.l.upper |= EXPDMASK << 20;
++      if (m << 1)
+ 	{
+-	  ldl.l.lower = (ldl.l.middle << (32 - shift)) | (ldl.l.lower >> shift);
+-          ldl.l.middle = ldl.l.middle >> shift;
++	  /* A quiet NaN with the upper bits of the old one.  */
++	  dl.l.upper |= 0x80000 | ((unsigned long) (m >> 43) & MANTDMASK);
++	  dl.l.lower = m >> 11;
+ 	}
+-      exp = 0;
++      return dl.d;
+     }
+-  else if (exp == EXPXMASK - EXCESSX + EXCESSD)
++  if (!m)
++    return dl.d;
++  while (!(m >> 63))
+     {
+-      exp = EXPDMASK;
+-      ldl.l.middle |= ldl.l.lower;
++      m <<= 1;
++      exp--;
+     }
+-  else if (exp >= EXPDMASK)
++
++  exp = exp - EXCESSX + EXCESSD;
++  if (exp >= EXPDMASK)
+     {
+-      exp = EXPDMASK;
+-      ldl.l.middle = 0;
+-      ldl.l.lower = 0;
++      dl.l.upper |= EXPDMASK << 20;
++      return dl.d;
+     }
+-  dl.l.upper |= exp << (32 - (EXPDBITS + 1));
+-  /* +1-1: add one for sign bit, but take one off for explicit-integer-bit */
+-  dl.l.upper |= (ldl.l.middle & MANTXMASK) >> (EXPDBITS + 1 - 1);
+-  dl.l.lower = (ldl.l.middle & MANTXMASK) << (32 - (EXPDBITS + 1 - 1));
+-  dl.l.lower |= ldl.l.lower >> (EXPDBITS + 1 - 1);
+-
+-  /*printf ("xfdf out: %g\n", dl.d);*/
++  /* The hidden bit adds one to the exponent, and so does a mantissa that
++     becomes too large by rounding.  */
++  if (exp <= 0)
++    m = xf_shift_round (m, 12 - exp);
++  else
++    m = xf_shift_round (m, 11) + ((unsigned long long) (exp - 1) << 52);
++  dl.l.upper |= (unsigned long) (m >> 32);
++  dl.l.lower = m;
+   return dl.d;
+ }
+ 
+@@ -558,12 +564,44 @@
+   return foo;
+ }
+ 
+-/* convert a long double to a float */
++/* convert a long double to a float, without rounding to double first */
+ float
+ __truncxfsf2 (long double ld)
+ {
+-  float foo = __truncdfsf2 (__truncxfdf2 (ld));
+-  return foo;
++  register long exp;
++  union float_long fl;
++  union long_double_long ldl;
++  unsigned long long m;
++
++  ldl.ld = ld;
++  exp = EXPX (ldl);
++  m = ((unsigned long long) ldl.l.middle << 32) | ldl.l.lower;
++  fl.l = SIGNX (ldl);
++
++  if (exp == EXPXMASK)
++    {
++      fl.l |= EXPMASK << 23;
++      if (m << 1)
++	fl.l |= 0x400000 | ((unsigned long) (m >> 40) & 0x7fffff);
++      return fl.f;
++    }
++  if (!m)
++    return fl.f;
++  while (!(m >> 63))
++    {
++      m <<= 1;
++      exp--;
++    }
++
++  exp = exp - EXCESSX + EXCESS;
++  if (exp >= EXPMASK)
++    fl.l |= EXPMASK << 23;
++  else if (exp <= 0)
++    fl.l |= (unsigned long) xf_shift_round (m, 41 - exp);
++  else
++    fl.l |= ((unsigned long) xf_shift_round (m, 40)
++	     + ((unsigned long) (exp - 1) << 23));
++  return fl.f;
+ }
+ 
+ /* convert an int to a long double */
+@@ -611,78 +649,381 @@
+   return SIGNX (ldl) ? -ldl.l.middle : ldl.l.middle;
+ }
+ 
+-/* The remaining provide crude math support by working in double precision.  */
++/* The arithmetic works on the 64 bits of the mantissa and rounds to the
++   nearest value, to even in the middle, as the 68881 does by default.
++
++   In the format of Motorola the smallest exponent is not special: the value
++   is always mantissa * 2^(exponent - EXCESSX - 64), also when the exponent
++   is 0.  */
++
++typedef unsigned long long xf_mant;
++
++#define XF_TOP		((xf_mant) 1 << 63)
++#define XF_BIAS		(EXCESSX + 1)
++
++struct xf_num
++{
++  long sign;			/* 0 or SIGNBIT */
++  long exp;			/* EXPXMASK for infinity and NaN */
++  xf_mant m;			/* top bit set, except for 0 and infinity */
++};
++
++static void
++xf_unpack (struct xf_num *n, long double x)
++{
++  union long_double_long ldl;
++
++  ldl.ld = x;
++  n->sign = SIGNX (ldl);
++  n->exp = EXPX (ldl);
++  n->m = ((xf_mant) ldl.l.middle << 32) | ldl.l.lower;
++  if (n->exp == EXPXMASK)
++    {
++      /* The integer bit does not count here.  */
++      n->m &= ~XF_TOP;
++      if (n->m)
++	n->m |= XF_TOP;
++    }
++  else if (n->m)
++    while (!(n->m & XF_TOP))
++      {
++	n->m <<= 1;
++	n->exp--;
++      }
++}
++
++static long double
++xf_make (long sign, long exp, xf_mant m)
++{
++  union long_double_long ldl;
++
++  ldl.l.upper = sign | (exp << 16);
++  ldl.l.middle = m >> 32;
++  ldl.l.lower = m;
++  return ldl.ld;
++}
++
++#define XF_ISNAN(n)	((n).exp == EXPXMASK && (n).m != 0)
++#define XF_ISINF(n)	((n).exp == EXPXMASK && (n).m == 0)
++#define XF_NAN()	xf_make (0, EXPXMASK, ~(xf_mant) 0)
++
++/* Return the NaN N as a quiet one.  */
++static long double
++xf_quiet (const struct xf_num *n)
++{
++  return xf_make (n->sign, EXPXMASK, n->m | (XF_TOP >> 1));
++}
++
++/* Round and pack a result.  EXTRA has the bits below M, its last bit also
++   stands for everything that is lower.  */
++static long double
++xf_round (long sign, long exp, xf_mant m, unsigned long extra)
++{
++  if (!m && !extra)
++    return xf_make (sign, 0, 0);
++
++  while (!(m & XF_TOP))
++    {
++      m = (m << 1) | (extra >> 31);
++      extra <<= 1;
++      exp--;
++    }
++
++  if (exp < 0)
++    {
++      long shift = -exp;
++
++      exp = 0;
++      if (shift > 65)
++	shift = 65;
++      while (shift--)
++	{
++	  extra = (extra >> 1) | (extra & 1) | ((unsigned long) (m & 1) << 31);
++	  m >>= 1;
++	}
++    }
++
++  if (extra > 0x80000000UL || (extra == 0x80000000UL && (m & 1)))
++    {
++      m++;
++      if (!m)
++	{
++	  m = XF_TOP;
++	  exp++;
++	}
++    }
++
++  if (exp >= EXPXMASK)
++    return xf_make (sign, EXPXMASK, 0);
++  return xf_make (sign, exp, m);
++}
++
++static long double
++xf_add (long double x1, long double x2, long flip)
++{
++  struct xf_num a, b;
++  unsigned long extra = 0;
++  long shift;
++
++  xf_unpack (&a, x1);
++  xf_unpack (&b, x2);
++  if (XF_ISNAN (a))
++    return xf_quiet (&a);
++  if (XF_ISNAN (b))
++    return xf_quiet (&b);
++  b.sign ^= flip;
++  if (XF_ISINF (a))
++    {
++      if (XF_ISINF (b) && a.sign != b.sign)
++	return XF_NAN ();
++      return xf_make (a.sign, EXPXMASK, 0);
++    }
++  if (XF_ISINF (b))
++    return xf_make (b.sign, EXPXMASK, 0);
++  if (!b.m)
++    {
++      if (!a.m)
++	return xf_make (a.sign & b.sign, 0, 0);
++      return xf_round (a.sign, a.exp, a.m, 0);
++    }
++  if (!a.m)
++    return xf_round (b.sign, b.exp, b.m, 0);
++
++  /* Let A be the one with the larger absolute value.  */
++  if (a.exp < b.exp || (a.exp == b.exp && a.m < b.m))
++    {
++      struct xf_num t = a;
++      a = b;
++      b = t;
++    }
++
++  shift = a.exp - b.exp;
++  if (shift > 66)
++    {
++      b.m = 0;
++      extra = 1;
++    }
++  else
++    {
++      if (shift >= 32)
++	{
++	  extra = (unsigned long) b.m;
++	  b.m >>= 32;
++	  shift -= 32;
++	}
++      while (shift--)
++	{
++	  extra = (extra >> 1) | (extra & 1) | ((unsigned long) (b.m & 1) << 31);
++	  b.m >>= 1;
++	}
++    }
++
++  if (a.sign == b.sign)
++    {
++      a.m += b.m;
++      if (a.m < b.m)
++	{
++	  extra = (extra >> 1) | (extra & 1) | ((unsigned long) (a.m & 1) << 31);
++	  a.m = (a.m >> 1) | XF_TOP;
++	  a.exp++;
++	}
++    }
++  else
++    {
++      a.m -= b.m;
++      if (extra)
++	{
++	  a.m--;
++	  extra = -extra;
++	}
++      if (!a.m && !extra)
++	return xf_make (0, 0, 0);
++    }
++  return xf_round (a.sign, a.exp, a.m, extra);
++}
+ 
+ long double
+ __addxf3 (long double x1, long double x2)
+ {
+-  return (double) x1 + (double) x2;
++  return xf_add (x1, x2, 0);
+ }
+ 
+ long double
+ __subxf3 (long double x1, long double x2)
+ {
+-  return (double) x1 - (double) x2;
++  return xf_add (x1, x2, SIGNBIT);
+ }
+ 
+ long double
+ __mulxf3 (long double x1, long double x2)
+ {
+-  return (double) x1 * (double) x2;
++  struct xf_num a, b;
++  xf_mant lo, mid, mid2, hi;
++  long sign;
++
++  xf_unpack (&a, x1);
++  xf_unpack (&b, x2);
++  if (XF_ISNAN (a))
++    return xf_quiet (&a);
++  if (XF_ISNAN (b))
++    return xf_quiet (&b);
++  sign = a.sign ^ b.sign;
++  if (XF_ISINF (a) || XF_ISINF (b))
++    {
++      if ((!XF_ISINF (a) && !a.m) || (!XF_ISINF (b) && !b.m))
++	return XF_NAN ();
++      return xf_make (sign, EXPXMASK, 0);
++    }
++  if (!a.m || !b.m)
++    return xf_make (sign, 0, 0);
++
++  lo = (xf_mant) (unsigned long) a.m * (unsigned long) b.m;
++  mid = (xf_mant) (unsigned long) (a.m >> 32) * (unsigned long) b.m;
++  mid2 = (xf_mant) (unsigned long) a.m * (unsigned long) (b.m >> 32);
++  hi = (xf_mant) (unsigned long) (a.m >> 32) * (unsigned long) (b.m >> 32);
++  mid += lo >> 32;
++  mid2 += (unsigned long) mid;
++  hi += (mid >> 32) + (mid2 >> 32);
++  return xf_round (sign, a.exp + b.exp - XF_BIAS + 1, hi,
++		   (unsigned long) mid2 | ((unsigned long) lo != 0));
+ }
+ 
+ long double
+ __divxf3 (long double x1, long double x2)
+ {
+-  return (double) x1 / (double) x2;
++  struct xf_num a, b;
++  xf_mant q;
++  unsigned long extra;
++  long sign, exp;
++  int i, top;
++
++  xf_unpack (&a, x1);
++  xf_unpack (&b, x2);
++  if (XF_ISNAN (a))
++    return xf_quiet (&a);
++  if (XF_ISNAN (b))
++    return xf_quiet (&b);
++  sign = a.sign ^ b.sign;
++  if (XF_ISINF (a))
++    return XF_ISINF (b) ? XF_NAN () : xf_make (sign, EXPXMASK, 0);
++  if (XF_ISINF (b))
++    return xf_make (sign, 0, 0);
++  if (!b.m)
++    return a.m ? xf_make (sign, EXPXMASK, 0) : XF_NAN ();
++  if (!a.m)
++    return xf_make (sign, 0, 0);
++
++  exp = a.exp - b.exp + XF_BIAS;
++  if (a.m < b.m)
++    {
++      exp--;
++      a.m <<= 1;
++    }
++  a.m -= b.m;
++  q = 1;
++  for (i = 0; i < 63; i++)
++    {
++      top = (a.m & XF_TOP) != 0;
++      a.m <<= 1;
++      q <<= 1;
++      if (top || a.m >= b.m)
++	{
++	  a.m -= b.m;
++	  q |= 1;
++	}
++    }
++
++  /* Compare the rest with a half.  */
++  extra = a.m != 0;
++  top = (a.m & XF_TOP) != 0;
++  a.m <<= 1;
++  if (top || a.m > b.m)
++    extra = 0x80000001UL;
++  else if (a.m == b.m)
++    extra = 0x80000000UL;
++  return xf_round (sign, exp, q, extra);
+ }
+ 
+ long double
+ __negxf2 (long double x1)
+ {
+-  return - (double) x1;
++  union long_double_long ldl;
++
++  ldl.ld = x1;
++  ldl.l.upper ^= SIGNBIT;
++  return ldl.ld;
++}
++
++/* Compare X1 with X2; the result is UNORD if one of them is a NaN.  */
++static long
++xf_cmp (long double x1, long double x2, long unord)
++{
++  struct xf_num a, b;
++  long res;
++
++  xf_unpack (&a, x1);
++  xf_unpack (&b, x2);
++  if (XF_ISNAN (a) || XF_ISNAN (b))
++    return unord;
++  if (!a.m && a.exp != EXPXMASK)
++    {
++      if (!b.m && b.exp != EXPXMASK)
++	return 0;
++      return b.sign ? 1 : -1;
++    }
++  if (!b.m && b.exp != EXPXMASK)
++    return a.sign ? -1 : 1;
++  if (a.sign != b.sign)
++    return a.sign ? -1 : 1;
++  if (a.exp != b.exp)
++    res = a.exp < b.exp ? -1 : 1;
++  else if (a.m != b.m)
++    res = a.m < b.m ? -1 : 1;
++  else
++    return 0;
++  return a.sign ? -res : res;
+ }
+ 
+ long
+ __cmpxf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, 1);
+ }
+ 
+ long
+ __eqxf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, 1);
+ }
+ 
+ long
+ __nexf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, 1);
+ }
+ 
+ long
+ __ltxf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, 1);
+ }
+ 
+ long
+ __lexf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, 1);
+ }
+ 
+ long
+ __gtxf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, -1);
+ }
+ 
+ long
+ __gexf2 (long double x1, long double x2)
+ {
+-  return __cmpdf2 ((double) x1, (double) x2);
++  return xf_cmp (x1, x2, -1);
+ }
+ 
+ #endif /* !__mcoldfire__ */
+--- a/libgcc/config/m68k/lb1sf68.S
++++ b/libgcc/config/m68k/lb1sf68.S
+@@ -1807,7 +1807,12 @@
+ 	movel	a0,d7		| get sign bit back into d7
+ 	tstl	d1		| we know d0 == 0x7ff00000, so check d1
+ 	bne	Ld$inop		| if d1 <> 0 a is NaN
+-	bra	Ld$overflow	| else signal overflow
++	cmpl	IMM (0x7ff00000),d2 | a is INFINITY, but b can be NaN
++	bhi	Ld$inop		|
++	blt	1f		|
++	tstl	d3		|
++	bne	Ld$inop		|
++1:	bra	Ld$overflow	| else signal overflow
+ 
+ | If either number is zero return zero, unless the other is +/-INFINITY or
+ | NaN, in which case we return NaN.
+@@ -2015,47 +2020,12 @@
+ 	bhi	3b		| if d1 > d2 skip the subtraction
+ 	bra	2b		| else go do it
+ 5:
+-| Now go ahead checking until we hit a one, which we store in d2.
+-	movel	IMM (DBL_MANT_DIG),d5
+-1:	cmpl	d2,d0		| is a < b?
+-	bhi	4f		| if b < a, exit
+-	beq	3f		| if d0==d2 check d1 and d3
+-2:	addl	d1,d1		| shift a by 1
+-	addxl	d0,d0		|
+-#ifndef __mcoldfire__
+-	dbra	d5,1b		| and branch back
+-#else
+-	subql	IMM (1), d5
+-	bpl	1b
+-#endif
+-	movel	IMM (0),d2	| here no sticky bit was found
+-	movel	d2,d3
+-	bra	5f			
+-3:	cmpl	d1,d3		| here d0==d2, so check d1 and d3
+-	bhi	2b		| if d1 > d2 go back
+-4:
+-| Here put the sticky bit in d2-d3 (in the position which actually corresponds
+-| to it; if you don't do this the algorithm loses in some cases). '
++| What is left of a tells if the result is exact.  If it is not, set a sticky
++| bit, below the bits of the result.
+ 	movel	IMM (0),d2
+-	movel	d2,d3
+-#ifndef __mcoldfire__
+-	subw	IMM (DBL_MANT_DIG),d5
+-	addw	IMM (63),d5
+-	cmpw	IMM (31),d5
+-#else
+-	subl	IMM (DBL_MANT_DIG),d5
+-	addl	IMM (63),d5
+-	cmpl	IMM (31),d5
+-#endif
+-	bhi	2f
+-1:	bset	d5,d3
+-	bra	5f
+-#ifndef __mcoldfire__
+-	subw	IMM (32),d5
+-#else
+-	subl	IMM (32),d5
+-#endif
+-2:	bset	d5,d2
++	orl	d0,d1
++	beq	5f
++	movel	IMM (0x10000),d2
+ 5:
+ | Finally we are finished! Move the longs in the address registers to
+ | their final destination:
+@@ -2137,9 +2107,10 @@
+ 	movel	a0,d7		| put a's sign bit back in d7 '
+ 	cmpl	IMM (0x7ff00000),d0 | compare d0 with INFINITY
+ 	bhi	Ld$inop		| if larger it is NaN
++	blt	1f		| if smaller d1 does not matter
+ 	tstl	d1		| 
+ 	bne	Ld$inop		| 
+-	bra	Ld$div$0	| else signal DIVIDE_BY_ZERO
++1:	bra	Ld$div$0	| else signal DIVIDE_BY_ZERO
+ 
+ Ldivdf$b$nf:
+ 	moveq	IMM (DIVIDE),d5
+@@ -3026,7 +2997,7 @@
+ 
+ 	subl	d3,d1		| result in d0-d1
+ 	subxl	d2,d0		|
+-	beq	Laddsf$ret	| if zero just exit
++	beq	Lsubsf$zero	| if zero just exit
+ 	bpl	1f		| if positive skip the following
+ 	bchg	IMM (31),d7	| change sign bit in d7
+ 	negl	d1
+@@ -3152,6 +3123,8 @@
+ 	bne	Lf$inop			| if mantissa not zero is NaN
+ 	bra	Lf$infty
+ 
++Lsubsf$zero:
++	moveq	IMM (0),d7	| a - a is +0, also if a is negative
+ Laddsf$ret:
+ | Normal exit (a and b nonzero, result is not NaN nor +/-infty).
+ | We have to clear the exception flags (just the exception type).

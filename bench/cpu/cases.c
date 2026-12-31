@@ -1,0 +1,80 @@
+/* Bugs of the m68k part of GCC, for every CPU. main returns the number of the first wrong case */
+#define NO __attribute__((noipa))
+typedef unsigned long long ull; typedef long long ll;
+/* PR 127841: subtract from memory with a source in memory */
+NO void subhi(ull *p, ull *q) { *p -= *q << 32; }
+NO void addhi(ull *p, ull *q) { *p += *q << 32; }
+NO ull many(ull a, ull b, ull c, ull d, ull e, ull f) { a -= b << 32; b -= c << 32; c -= d << 32; d -= e << 32; e -= f << 32; f -= a << 32; return a ^ b * 3 ^ c * 5 ^ d * 7 ^ e * 9 ^ f * 11; }
+/* PR 130073: compare with zero */
+struct s { int code; ll val; };
+NO int classify(struct s *p) { if (p->val > 0 && p->val <= 8) return 1; if (p->val < 0 && p->val >= -8) return 2; return 0; }
+NO int le0(ll a, ll *q) { int r = a <= 0; *q = a; return r; }
+NO int gt0(ll a, ll *q) { int r = 0; if (a > 0) r = 3; *q = a; return r; }
+/* the address of a store must outlive the scratch register */
+NO void shi(ll *p, short *q) { *p = (ll)*q << 32; }
+NO ll *shipre(ll *p, short *q) { *--p = (ll)*q << 32; return p; }
+NO void hi32(ll *p, int i, ll *q) { p[i] = *q >> 32; }
+NO ll rnd63(ll *p, int i) { ull x = p[i]; return x + (x >> 63); }
+NO void d2i(int *p, int i, double d) { p[i] = d; }
+NO void d2s(short *p, int i, double d) { p[i] = d; }
+NO void d2c(signed char *p, int i, double d) { p[i] = d; }
+NO ull umul(unsigned a, unsigned b) { return (ull)a * b; }
+NO ll smul(int a, int b) { return (ll)a * b; }
+NO unsigned div10(unsigned a) { return a / 10; }
+NO int div7(int a) { return a / 7; }
+NO double pi(void) { return 3.14159265358979323846; }
+NO double x8(double a) { return a * 8.0; }
+NO int isless(double a, double b) { return a < b; }
+/* PR 126121: bit numbers */
+NO void setb(unsigned char *p, int n) { *p |= 1 << (n & 7); }
+NO void clrb(unsigned char *p, int n) { *p &= ~(1 << (n & 7)); }
+NO void setbn(unsigned char *p, int n) { *p |= 1 << n; }
+NO void clrbn(unsigned char *p, int n) { *p &= ~(1 << n); }
+NO void setb7(unsigned char *p, int n) { *p |= 0x80 >> (n & 7); }
+/* PR 129298: the address of a variable is not a constant for __builtin_constant_p, so this path must stay */
+static struct { ll a[2]; } __attribute__((aligned(32))) aligned;
+static inline __attribute__((always_inline)) int known(void *base, unsigned size) { __UINTPTR_TYPE__ p = (__UINTPTR_TYPE__)base + 8;
+  if (__builtin_constant_p(p) && (p & 7) == 0) return 1; else if (__builtin_constant_p(size)) return 2; else return 3; }
+static inline __attribute__((always_inline)) int known2(void *base) { if (__builtin_constant_p(base)) return 1; return 2; }
+NO int isknown(void) { return known(&aligned, sizeof aligned); }
+NO int isknown2(void) { return known2(&aligned); }
+#if defined __HAVE_68881__ || defined __mcffpu__
+/* PR 123213: a handler that computes must not change the condition codes of the FPU */
+#ifdef __mcoldfire__
+#define CTRL "fmove.l"
+#define FTST "ftst.d"
+#else
+#define CTRL "fmovem.l"
+#define FTST "ftst.x"
+#endif
+extern volatile double va, vb, vc; volatile double va = 3, vb = 5, vc;
+NO __attribute__((interrupt_handler)) void handler(void) { vc = va * vb - 100; if (vc < 0) va += 1; }
+NO __attribute__((interrupt_handler, optimize("no-omit-frame-pointer"))) void handler2(void) { volatile int x[9]; x[3] = vb; vc = va * x[3] - 100; if (vc < 0) va += 1; }
+NO static int irq(void (*h)(void)) {
+  unsigned base, before, after; double keep = 7.5; void (**v)(void);
+  extern unsigned vectors[]; v = (void (**)(void))vectors; v[32] = h; (void)base;
+  __asm__ volatile("" FTST " %2\n\t" CTRL " %%fpsr,%0\n\ttrap #0\n\t" CTRL " %%fpsr,%1" : "=d"(before), "=d"(after) : "f"(keep) : "memory");
+  __asm__ volatile("" : : "f"(keep));
+  return before == after && keep == 7.5 && (after & 0x0c000000) == 0; }
+#endif
+int main(void) {
+  static ull v[4]; ull a, b; ll l, m[3], *lp; short h; int i, w[4]; short sh[4]; signed char c[4]; unsigned char u;
+  a = 0x500000007ull; b = 0x1200000003ull; subhi(&a, &b); if (a != 0x200000007ull) return 1; addhi(&a, &b); if (a != 0x500000007ull) return 2;
+  if (many(1, 2, 3, 4, 5, 6) != ((1 - (2ull << 32)) ^ (2 - (3ull << 32)) * 3 ^ (3 - (4ull << 32)) * 5 ^ (4 - (5ull << 32)) * 7 ^ (5 - (6ull << 32)) * 9 ^ (6 - ((1 - (2ull << 32)) << 32)) * 11)) return 3;
+  { static const ll t[] = { -32, -8, -1, 0, 1, 8, 9, 32, -0x100000000ll, 0x100000004ll }; static const char e[] = { 0, 2, 2, 0, 1, 1, 0, 0, 0, 0 };
+    for (i = 0; i < 10; i++) { struct s x = { 0, t[i] }; if (classify(&x) != e[i]) return 4; if (le0(t[i], &l) != (t[i] < 1) || l != t[i]) return 5; if (gt0(t[i], &l) != (t[i] >= 1) * 3 || l != t[i]) return 6; } }
+  h = -5; shi(&l, &h); if (l != -5ll * 0x100000000ll) return 7;
+  m[0] = m[1] = m[2] = 0x1111222233334444ll; lp = shipre(m + 2, (short *)&m[1] + 3); if (lp != m + 1 || m[1] != 0x444400000000ll || m[0] != 0x1111222233334444ll) return 8;
+  l = -0x7edcba9876543210ll; hi32(m, 2, &l); if (m[2] != -0x7edcba99ll) return 9;
+  m[1] = -7; m[0] = 7; if (rnd63(m, 1) != -6 || rnd63(m, 0) != 7) return 10;
+  d2i(w, 2, -123456.75); d2s(sh, 3, 1234.99); d2c(c, 1, -100.5); if (w[2] != -123456 || sh[3] != 1234 || c[1] != -100) return 11;
+  if (umul(0xfffffffb, 0xfffffff7) != 0xfffffff20000002dull || smul(-5, 0x7fffffff) != -10737418235ll) return 12;
+  if (div10(4294967295u) != 429496729 || div7(-1000000001) != -142857143) return 13;
+  if (pi() != 3.14159265358979323846 || x8(1.25) != 10.0 || !isless(1, 2) || isless(2, 1)) return 14;
+  for (i = 0; i < 40; i++) { u = 0x24; setb(&u, i); if (u != (0x24 | 1 << i % 8)) return 15; clrb(&u, i); if (u != (0x24 & ~(1 << i % 8))) return 16; u = 1; setb7(&u, i); if (u != (1 | 128 >> i % 8)) return 17; }
+  for (i = 0; i < 31; i++) { u = 0x24; setbn(&u, i); if (u != (unsigned char)(0x24 | 1 << i)) return 20; clrbn(&u, i); if (u != (unsigned char)((0x24 | 1 << i) & ~(1 << i))) return 21; }
+  i = isknown(); if (i < 1 || i > 3) return 22; i = isknown2(); if (i < 1 || i > 2) return 23;
+#if defined __HAVE_68881__ || defined __mcffpu__
+  if (!irq(handler) || vc != -85 || va != 4) return 18; if (!irq(handler2) || vc != -80 || va != 5) return 19;
+#endif
+  (void)v; return 0; }

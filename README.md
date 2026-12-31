@@ -30,8 +30,9 @@ It downloads the sources, checks them and applies `patches/`:
 | 19 | Loops count down from the number of rounds, and take the last value of a pointer from its register, without working it out again |
 | 20 | Loops that look for something, as `memchr`, step the pointer while they compare, and end with one `dbcc`. Fixes two compiler crashes and `__builtin_eh_return` |
 | 21 | Knows which bits of a register are set when only a byte of it changes. Tests with a known answer go away, and the code behind them: Galaga is 3% smaller. Sums of bytes stay in one register |
+| 22 | Known bugs of GCC that can give wrong programs, for all 680x0 and ColdFire CPUs, and mistakes in the software floating point of libgcc. [BUGS.md](BUGS.md) has those that we found ourselves, and what is left |
 
-Build programs again that were made without patches 15 to 17, or with another GCC 15 or 16, mainly if they copy to a fixed
+Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
 
 ## Arguments in registers
@@ -68,6 +69,15 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `saved.py files.s` | No function changes a register of the caller before it saved it, for functions that can leave early |
+
+`bench/cpu/` has the tests for all 13 kinds of 68k CPU, from the 68000 to ColdFire with an FPU. They run in
+`qemu-system-m68k`. `libgcc.sh gcc folder` comes first, it makes a libgcc for each CPU.
+
+| Script | What it does |
+|---|---|
+| `cases.sh gcc folder` | The bugs of the m68k part that were fixed |
+| `fpu.sh gcc folder` | `float`, `double` and `long double`, compared with exact results |
+| `torture.sh gcc folder results flags` | The execute tests of GCC. `CPUS="68000 68040"` takes only those CPUs |
 
 To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.
 Some tests of GCC fail with it as well, so look at the difference between the two.

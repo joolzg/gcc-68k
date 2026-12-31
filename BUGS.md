@@ -1,0 +1,79 @@
+# New bugs of GCC found here
+
+Bugs that we found ourselves in GCC 16.2, so without a number (PR) of GCC's bug list. Bugs that others reported have their
+number at the start of the patches, most of them in `patches/22-fix-known-bugs.patch`.
+
+State: *fixed* = in patch 22. "Reported" says if GCC knows about it; before a report,
+search their list once more, as it was not searched for these bugs. GCC takes no patches written by an AI, so a report has to be
+in your own words.
+
+Order of work: bugs that affect the 68000 come first, then those of the other CPUs. So the 68000 is also the first in every test.
+
+## 1. Bugs that affect the 68000
+
+### Compiler
+
+| # | Bug | Example | Seen to fail | State | Reported |
+|---|---|---|---|---|---|
+| 1 | `adddi_lshrdi_63`: the index register is overwritten by the first load and then used for the second one | `long long f(unsigned long long *p, int i) { return p[i] + (p[i] >> 63); }` | yes, 68000, `-O1` and up | fixed | no |
+| 2 | `ashrdi_const32_mem`: the scratch register can be the index register of the address that is written after it | `p[i] = *q >> 32;` with `long long` | no, found by reading | fixed | no |
+| 4 | `ashldi_sexthi`: the scratch register can be the address register of the result | `*p = (long long)*q << 32;` with `short *q` | no, found by reading | fixed | no |
+| 5 | `ashldi_sexthi` with `*--p`: the low half is cleared before the source is read, wrong if they overlap | `*--p = (long long)*q << 32;` | no, found by reading | fixed | no |
+
+### Software floating point (libgcc), all CPUs without an FPU
+
+| # | Bug | Example | Seen to fail | State | Reported |
+|---|---|---|---|---|---|
+| 6 | `__divdf3`: a number divided by zero gives NaN and not infinity if the low 32 bits of the number are not zero | `1.1 / 0.0` | yes, 68000 | fixed | no |
+| 7 | `__muldf3`: infinity times NaN gives infinity | `inf * nan` | yes, 68000 | fixed | no |
+| 8 | `__subsf3`, `__addsf3`: the result zero is -0 if the first number is negative | `-2.0f + 2.0f` | yes, 68000 | fixed | no |
+| 9 | `__gtxf2`, `__gexf2` (`long double`): true if a number is NaN | `nan > 1.0L` | yes, 68000 | fixed, with PR 128893 | no |
+| 10 | `__divdf3`: the bit that says that a result is not exact is lost, so the last bit of a division is sometimes wrong | `0x1.fffffffffffffp+0 / 0x1.ffffffffffffep+0` gives 1.0 | yes, 68000, 18 of 1000 difficult cases | fixed | no |
+
+## 2. Bugs of other CPUs only
+
+| # | Bug | Example | Seen to fail | State | Reported |
+|---|---|---|---|---|---|
+| 3 | `fix_truncdfsi2`, `hi2`, `qi2` (68040): the same with the two scratch registers of a conversion to an integer in memory | `p[i] = d;` with `int *p; double d;` | no, found by reading | fixed | no |
+
+## 3. Not a bug on Linux, but wrong for us
+
+| # | What | Example | Seen to fail | State |
+|---|---|---|---|---|
+| 11 | Nested functions whose address is taken call Linux (`trap #0`) to clear the cache. Without Linux, as on an Atari ST, this crashes. The 68000 and 68010 have no cache, so they do not make the call any longer. From the 68020 on the call is needed, because there is a cache. A program without Linux then needs its own `__clear_cache` or `trap #0` handler | `int f(int a) { int g(int b) { return a + b; } return call(g); }` | yes, 68000 | fixed for 68000 and 68010 |
+
+## 4. By design: the FPU rounds differently
+
+The original compiler gives the same results in all of these cases.
+
+- **68020 and 68030 with an FPU, and `-m68020-40`, `-m68020-60`:** the 68881 calculates with 64 bits of mantissa, and GCC keeps the extra
+  bits until a value is stored in memory. So `x + small == x` can be false where it is true elsewhere (PR 95921 is about the same for
+  `sqrt`). Three tests of GCC fail because of this: `ieee/20030331-1`, `ieee/mul-subnormal-single-1` and `ieee/pr109008`. With
+  `-fexcess-precision=standard` they pass.
+- **68040, 68060 and ColdFire with an FPU:** extremely small results are rounded twice, once in the register and once when they are
+  stored, so the last bit can be wrong. This is about `float` values below 1.2e-38. `ieee/mul-subnormal-single-1` fails, also with
+  `-fexcess-precision=standard`.
+
+## 5. Known at GCC, and not fixed here
+
+Bugs from GCC's list that we looked at for patch 22 and left open.
+
+| PR | What | Why it is open |
+|---|---|---|
+| 128638, 128645 | A load is moved past a store of another type | No fix at GCC. The examples give the right result with our compiler, on a 68000 at all levels |
+| 126270 | The upper bits of a register are garbage after a sign extension was removed | No fix at GCC. The example gives the right result with our compiler |
+| 104028 | "value out of range" for a very large `switch` | The assembler stops with an error, so there is no wrong program. `-mlong-jump-table-offsets` helps |
+| 98262 | `a6` in the list of an `asm` | GCC says that `a6` cannot be used there. No wrong program |
+| 121847, 128546 | Compiler crashes with the new register allocator | Only with `-mlra`, which is off for us |
+| 121941 | Thread-local variables, weak symbols | Only for Linux |
+| 122108, 123816, 123915 | Fixed-point types (`_Accum`, `_Fract`) | Hardly used |
+| 28889, 28896 | `-fstack-limit-symbol` on a 68000 | Option hardly used |
+| 33068 | `volatile` bit-fields in C++ | Not looked into |
+| 118977 | `__atomic_test_and_set` is missing on ColdFire | Belongs to libatomic, which we do not build |
+| 129533, 126604 | C++: constant expressions, `std::inclusive_scan` | We build no libstdc++, and the first one is not looked into |
+
+PR 127989 (`volatile` read with fewer bits than declared) does not happen on a 68k.
+
+## Tests
+
+`bench/cpu/` has the tests: `cases.sh` for the compiler, `fpu.sh` for floating point. They run on every kind of 68k CPU in qemu.
