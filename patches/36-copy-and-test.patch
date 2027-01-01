@@ -1,0 +1,279 @@
+Copies from memory to memory that test the value, and no index with -Os.
+
+  while ((*dst++ = *src++) != 0);
+
+was move.b (%a1)+,%d0 ; move.b %d0,(%a0)+ ; jne.  The register is not needed,
+as a copy from memory to memory sets the flags too: move.b (%a1)+,(%a0)+ ;
+jne, 22 cycles in place of 26.  The last of our passes makes one instruction
+of the three, if nothing else needs the register.
+
+With -Os the same loop had an index for both addresses, 50 cycles and longer.
+An address with an index was only counted as expensive without -Os, but it has
+a second word too.
+
+Only for the 68000, the copy also for the 68010.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -210,6 +210,7 @@
+ static bool m68k_predict_doloop_p (class loop *);
+ static void m68k_near_branches (void);
+ static void m68k_reorg (void);
++static bool m68k_only_dbra_p (basic_block);
+ static bool m68k_legitimate_combined_insn (rtx_insn *);
+ static int m68k_address_cost (rtx, machine_mode, addr_space_t, bool);
+ static const char *m68k_invalid_within_doloop (const rtx_insn *);
+@@ -15827,6 +15828,131 @@
+     }
+ }
+ 
++/* Debug insns of BB from INSN on do not find a value in REG any more.  */
++
++static void
++m68k_forget_value (rtx_insn *insn, basic_block bb, rtx reg)
++{
++  for (; insn; insn = NEXT_INSN (insn))
++    {
++      if (DEBUG_BIND_INSN_P (insn))
++	{
++	  if (m68k_mentions_p (reg, INSN_VAR_LOCATION_LOC (insn)))
++	    {
++	      INSN_VAR_LOCATION_LOC (insn) = gen_rtx_UNKNOWN_VAR_LOC ();
++	      df_insn_rescan (insn);
++	    }
++	}
++      else if (NONDEBUG_INSN_P (insn) && reg_set_p (reg, insn))
++	break;
++      if (insn == BB_END (bb))
++	break;
++    }
++}
++
++/* If BB ends with
++
++     move.b (%a1)+,%d0 ; move.b %d0,(%a0)+ ; jne
++
++   and nothing else needs %d0, copy from memory to memory.  That sets the flags
++   too.  */
++
++static bool
++m68k_copy_and_test (basic_block bb)
++{
++  rtx_insn *jump = BB_END (bb);
++  if (!JUMP_P (jump) || !any_condjump_p (jump)
++      || GET_CODE (PATTERN (jump)) != SET)
++    return false;
++  rtx_insn *store = prev_nonnote_nondebug_insn_bb (jump);
++  rtx_insn *load = store ? prev_nonnote_nondebug_insn_bb (store) : NULL;
++  if (!load || !NONJUMP_INSN_P (load) || !NONJUMP_INSN_P (store)
++      || GET_CODE (PATTERN (load)) != SET || GET_CODE (PATTERN (store)) != SET
++      || RTX_FRAME_RELATED_P (load) || RTX_FRAME_RELATED_P (store))
++    return false;
++
++  rtx reg = SET_DEST (PATTERN (load)), from = SET_SRC (PATTERN (load));
++  rtx to = SET_DEST (PATTERN (store));
++  if (!DATA_REG_P (reg) || !MEM_P (from) || !MEM_P (to)
++      || !rtx_equal_p (SET_SRC (PATTERN (store)), reg)
++      || GET_MODE (to) != GET_MODE (reg)
++      || MEM_VOLATILE_P (from) || MEM_VOLATILE_P (to)
++      || m68k_mentions_p (reg, from) || m68k_mentions_p (reg, to)
++      || REGNO_REG_SET_P (df_get_live_out (bb), REGNO (reg)))
++    return false;
++  const machine_mode mode = GET_MODE (reg);
++  if (mode != QImode && mode != HImode && mode != SImode)
++    return false;
++
++  rtx source = SET_SRC (PATTERN (jump)), cond = XEXP (source, 0);
++  if (!COMPARISON_P (cond) || !rtx_equal_p (XEXP (cond, 0), reg)
++      || XEXP (cond, 1) != const0_rtx)
++    return false;
++  switch (GET_CODE (cond))
++    {
++    case EQ: case NE: case LT: case LE: case GT: case GE:
++      break;
++    default:
++      return false;
++    }
++
++  /* A dbra behind it makes a dbCC of the jump, that is better.  */
++  edge e;
++  edge_iterator ei;
++  FOR_EACH_EDGE (e, ei, bb->succs)
++    if ((e->flags & EDGE_FALLTHRU) && m68k_only_dbra_p (e->dest))
++      return false;
++
++  /* The steps are written on their own, as FROM is there twice.  */
++  rtx step[2] = { NULL_RTX, NULL_RTX }, *mems[2] = { &from, &to };
++  for (int i = 0; i < 2; i++)
++    {
++      rtx addr = XEXP (*mems[i], 0);
++      if (GET_CODE (addr) == POST_INC)
++	{
++	  step[i] = XEXP (addr, 0);
++	  if (!ADDRESS_REG_P (step[i]) || REGNO (step[i]) == SP_REG)
++	    return false;
++	  *mems[i] = replace_equiv_address_nv (*mems[i], step[i]);
++	}
++      else if (m68k_steps_p (addr, NULL_RTX))
++	return false;
++    }
++  if ((step[0] && m68k_mentions_p (step[0], to))
++      || (step[1] && m68k_mentions_p (step[1], from)))
++    return false;
++
++  rtx test = gen_rtx_fmt_ee (GET_CODE (cond), VOIDmode, from, const0_rtx);
++  auto_vec<rtx, 4> sets;
++  sets.safe_push (gen_rtx_SET (pc_rtx,
++			       gen_rtx_IF_THEN_ELSE (VOIDmode, test,
++						     XEXP (source, 1),
++						     XEXP (source, 2))));
++  sets.safe_push (gen_rtx_SET (copy_rtx (to), copy_rtx (from)));
++  for (int i = 0; i < 2; i++)
++    if (step[i])
++      sets.safe_push (gen_rtx_SET (step[i],
++				   plus_constant (SImode, step[i],
++						  GET_MODE_SIZE (mode))));
++  rtx body = gen_rtx_PARALLEL (VOIDmode, gen_rtvec_v (sets.length (),
++						      sets.address ()));
++  if (!validate_change (jump, &PATTERN (jump), body, false))
++    return false;
++  if (dump_file)
++    fprintf (dump_file, "insns %d and %d copy in jump %d\n",
++	     INSN_UID (load), INSN_UID (store), INSN_UID (jump));
++  if (rtx note = find_regno_note (jump, REG_DEAD, REGNO (reg)))
++    remove_note (jump, note);
++  m68k_forget_value (load, bb, reg);
++  FOR_EACH_EDGE (e, ei, bb->succs)
++    if (e->dest != EXIT_BLOCK_PTR_FOR_FN (cfun))
++      m68k_forget_value (BB_HEAD (e->dest), e->dest, reg);
++  delete_insn (load);
++  delete_insn (store);
++  df_insn_rescan (jump);
++  return true;
++}
++
+ unsigned int
+ pass_m68k_autoinc::execute (function *)
+ {
+@@ -15892,6 +16018,12 @@
+   if (optimize > 1)
+     FOR_EACH_BB_FN (bb, cfun)
+       m68k_unroll (bb);
++  if (TUNE_68000_10 && !TARGET_COLDFIRE)
++    {
++      df_analyze ();
++      FOR_EACH_BB_FN (bb, cfun)
++	m68k_copy_and_test (bb);
++    }
+   return 0;
+ }
+ 
+@@ -15912,7 +16044,8 @@
+   if (bb != EXIT_BLOCK_PTR_FOR_FN (cfun))
+     FOR_BB_INSNS (bb, insn)
+       if (NONDEBUG_INSN_P (insn))
+-	return JUMP_P (insn) && GET_CODE (PATTERN (insn)) == PARALLEL;
++	return (JUMP_P (insn) && GET_CODE (PATTERN (insn)) == PARALLEL
++		&& !MEM_P (SET_DEST (XVECEXP (PATTERN (insn), 0, 1))));
+   return false;
+ }
+ 
+@@ -16276,7 +16409,7 @@
+ m68k_address_cost (rtx x, machine_mode mode, addr_space_t as, bool speed)
+ {
+   int cost = default_address_cost (x, mode, as, speed);
+-  if (TUNE_68000 && speed && GET_CODE (x) == PLUS && !CONSTANT_P (XEXP (x, 1)))
++  if (TUNE_68000 && GET_CODE (x) == PLUS && !CONSTANT_P (XEXP (x, 1)))
+     cost += 2;
+   return cost;
+ }
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -5994,6 +5994,87 @@
+ #endif
+ })
+ 
++;; A copy from memory to memory sets the flags.  Made by m68k_copy_and_test.  The
++;; steps of the address registers are sets of their own here.
++(define_insn "*copy_and_branch<mode>"
++  [(set (pc)
++	(if_then_else (match_operator 1 "ordered_comparison_operator"
++		       [(match_operand:I 2 "memory_operand" "m")
++			(const_int 0)])
++		      (label_ref (match_operand 3 ""))
++		      (pc)))
++   (set (match_operand:I 0 "memory_operand" "=m")
++	(match_dup 2))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE && reload_completed
++   && signed_condition (GET_CODE (operands[1])) == GET_CODE (operands[1])"
++{
++  output_asm_insn ("move<sz> %2,%0", operands);
++  return m68k_output_branch_integer (GET_CODE (operands[1]));
++})
++
++(define_insn "*copy_from_and_branch<mode>"
++  [(set (pc)
++	(if_then_else (match_operator 1 "ordered_comparison_operator"
++		       [(mem:I (match_operand:SI 2 "register_operand" "+a"))
++			(const_int 0)])
++		      (label_ref (match_operand 3 ""))
++		      (pc)))
++   (set (match_operand:I 0 "memory_operand" "=m")
++	(mem:I (match_dup 2)))
++   (set (match_dup 2)
++	(plus:SI (match_dup 2) (match_operand:SI 4 "const_int_operand" "n")))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE && reload_completed
++   && signed_condition (GET_CODE (operands[1])) == GET_CODE (operands[1])
++   && INTVAL (operands[4]) == (int) GET_MODE_SIZE (<MODE>mode)"
++{
++  output_asm_insn (MOTOROLA ? "move<sz> (%2)+,%0"
++		   : "move<sz> %2@+,%0", operands);
++  return m68k_output_branch_integer (GET_CODE (operands[1]));
++})
++
++(define_insn "*copy_to_and_branch<mode>"
++  [(set (pc)
++	(if_then_else (match_operator 1 "ordered_comparison_operator"
++		       [(match_operand:I 2 "memory_operand" "m")
++			(const_int 0)])
++		      (label_ref (match_operand 3 ""))
++		      (pc)))
++   (set (mem:I (match_operand:SI 0 "register_operand" "+a"))
++	(match_dup 2))
++   (set (match_dup 0)
++	(plus:SI (match_dup 0) (match_operand:SI 4 "const_int_operand" "n")))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE && reload_completed
++   && signed_condition (GET_CODE (operands[1])) == GET_CODE (operands[1])
++   && INTVAL (operands[4]) == (int) GET_MODE_SIZE (<MODE>mode)"
++{
++  output_asm_insn (MOTOROLA ? "move<sz> %2,(%0)+"
++		   : "move<sz> %2,%0@+", operands);
++  return m68k_output_branch_integer (GET_CODE (operands[1]));
++})
++
++(define_insn "*copy_both_and_branch<mode>"
++  [(set (pc)
++	(if_then_else (match_operator 1 "ordered_comparison_operator"
++		       [(mem:I (match_operand:SI 2 "register_operand" "+a"))
++			(const_int 0)])
++		      (label_ref (match_operand 3 ""))
++		      (pc)))
++   (set (mem:I (match_operand:SI 0 "register_operand" "+a"))
++	(mem:I (match_dup 2)))
++   (set (match_dup 2)
++	(plus:SI (match_dup 2) (match_operand:SI 4 "const_int_operand" "n")))
++   (set (match_dup 0)
++	(plus:SI (match_dup 0) (match_operand:SI 5 "const_int_operand" "n")))]
++  "TUNE_68000_10 && !TARGET_COLDFIRE && reload_completed
++   && signed_condition (GET_CODE (operands[1])) == GET_CODE (operands[1])
++   && INTVAL (operands[4]) == (int) GET_MODE_SIZE (<MODE>mode)
++   && INTVAL (operands[5]) == (int) GET_MODE_SIZE (<MODE>mode)"
++{
++  output_asm_insn (MOTOROLA ? "move<sz> (%2)+,(%0)+"
++		   : "move<sz> %2@+,%0@+", operands);
++  return m68k_output_branch_integer (GET_CODE (operands[1]));
++})
++
+ ;; Decrement-and-branch insns.
+ (define_insn "*dbne_hi"
+   [(set (pc)

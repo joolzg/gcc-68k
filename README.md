@@ -63,6 +63,7 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 32 | 33 fixes of the official GCC 16 branch since 16.2, and two of GCC 17. Ten of the bugs gave wrong programs on a 68000, for example comparisons of bit-fields that are put together, and loops over a constant string. Also a wrong `strlen` after the start of a string was overwritten (PR 129326). No speed change |
 | 33 | Wrong values with an FPU, 68020 to 68060 and ColdFire: a `float` that was kept over a call was sometimes read back from the wrong 4 bytes. Actua Soccer for the TT had it. Does not change code for a 68000 |
 | 34 | 16 bit multiplication by a constant on the 68000 and 68010: `x * 40` is done with shifts and additions where that is faster, 32 cycles in place of 50. Not with `-Os`. Hardly changes the speed of the games, CoreMark, zlib and Doom |
+| 36 | `while ((*d++ = *s++) != 0);` copies straight from memory to memory, 22 cycles per character in place of 26. With `-Os` loops have more often a pointer for each array and no index: CoreMark is 0.4% smaller, the games 0.3%, zlib 0.1%, Linux hardly. That string copy takes 22 cycles in place of 50 |
 
 `patches/unused/` has patches that work but are not worth it yet. `build.sh` does not apply them.
 
@@ -110,6 +111,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `linux.sh name gcc-prefix boot\|test\|test2 Os\|O2` | Builds [Linux for the Atari ST](https://github.com/udoschneider/stlx) and starts it in Hatari, `test` and `test2` with the tests that Linux has for itself. `linux-log.py` compares the results of two compilers |
 | `restored.py files.s` | Every function gives the registers of the caller back with the right values, on every path to `rts` |
+| `copytest.sh gcc reference` | Copies that also test the value, in all sizes and with all comparisons |
 
 `bench/cpu/` has the tests for all 13 kinds of 68k CPU, from the 68000 to ColdFire with an FPU. They run in
 `qemu-system-m68k`. `libgcc.sh gcc folder` comes first, it makes a libgcc for each CPU.
