@@ -1,0 +1,62 @@
+Multiplication of 16-bit values by a constant on the 68000.
+
+GCC counted muls.w as 20 cycles, but it takes 42 and 2 more for every change
+between the bits of the constant.  So x * 40 was a muls.w #40, 50 cycles,
+where three additions and a shift take 32.  The cost now depends on the
+constant, and a shift to the left of a 16-bit value has its real cost.
+
+Only for the 68000 and 68010, and not with -Os.  A product of 32 bits keeps
+the old cost: shifts and additions of 32 bits were mostly slower than one
+muls.w or mulu.w.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -3481,6 +3481,23 @@
+     }
+ }
+ 
++/* The cost of a 16-bit multiplication by X on the 68000, as 4 for 4 cycles.
++   muls.w #x,%d0 takes 42 cycles and 2 more for every place where a bit of X
++   differs from the one below it.  Shifts and adds need copies and often one
++   more register, which synth_mult does not count, so take 16 off.  */
++
++static int
++m68k_mulhi_cost (rtx x)
++{
++  int cycles = 50;
++  if (CONST_INT_P (x))
++    {
++      unsigned HOST_WIDE_INT n = INTVAL (x);
++      cycles = 42 + 2 * popcount_hwi ((n ^ (n << 1)) & 0xffff);
++    }
++  return cycles - 16;
++}
++
+ static bool
+ m68k_rtx_costs (rtx x, machine_mode mode, int outer_code,
+ 		int opno ATTRIBUTE_UNUSED,
+@@ -3580,7 +3597,11 @@
+         {
+ 	  if (GET_CODE (XEXP (x, 1)) == CONST_INT)
+ 	    {
+-	      if (INTVAL (XEXP (x, 1)) < 16)
++	      /* The real time, to compare with m68k_mulhi_cost.  */
++	      if (code == ASHIFT && speed && mode == HImode
++		  && IN_RANGE (INTVAL (XEXP (x, 1)), 1, 8))
++		*total = 6 + 2 * INTVAL (XEXP (x, 1));
++	      else if (INTVAL (XEXP (x, 1)) < 16)
+ 	        *total = COSTS_N_INSNS (2) + INTVAL (XEXP (x, 1)) / 2;
+ 	      else
+ 	        /* We're using clrw + swap for these cases.  */
+@@ -3610,7 +3631,11 @@
+       if ((GET_CODE (XEXP (x, 0)) == ZERO_EXTEND
+ 	   || GET_CODE (XEXP (x, 0)) == SIGN_EXTEND)
+ 	  && mode == SImode)
++        /* Not m68k_mulhi_cost: shifts and adds of 32 bits are slower, and
++	   were mostly worse than one mulu or muls.  */
+         *total = COSTS_N_INSNS (MULW_COST);
++      else if (TUNE_68000_10 && speed && (mode == QImode || mode == HImode))
++	*total = m68k_mulhi_cost (XEXP (x, 1));
+       else if (mode == QImode || mode == HImode)
+         *total = COSTS_N_INSNS (MULW_COST);
+       else

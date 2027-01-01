@@ -62,6 +62,7 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 31 | Wrong programs when memory is read with several types, and one of those reads is on a path that does not run (PR 128637, 128638, 128645), and when a loop reads one place in two ways (PR 127858). Two equal `switch` tables no longer end in "value out of range" (PR 104028). Smaller bugs (PR 126270, 128461, 129533). No speed change |
 | 32 | 33 fixes of the official GCC 16 branch since 16.2, and two of GCC 17. Ten of the bugs gave wrong programs on a 68000, for example comparisons of bit-fields that are put together, and loops over a constant string. Also a wrong `strlen` after the start of a string was overwritten (PR 129326). No speed change |
 | 33 | Wrong values with an FPU, 68020 to 68060 and ColdFire: a `float` that was kept over a call was sometimes read back from the wrong 4 bytes. Actua Soccer for the TT had it. Does not change code for a 68000 |
+| 34 | 16 bit multiplication by a constant on the 68000 and 68010: `x * 40` is done with shifts and additions where that is faster, 32 cycles in place of 50. Not with `-Os`. Hardly changes the speed of the games, CoreMark, zlib and Doom |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.

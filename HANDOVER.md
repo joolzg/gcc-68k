@@ -1,8 +1,8 @@
 # Handover, 1 January 2027
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 33. Patches 15 to 17, 22, 23 and 31 to 33 fix
-wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, the other five with 01 to 30: the later patches do not change
-their code. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
+The compiler works and is installed in `toolchain/`, with patches 01 to 34. Patches 15 to 17, 22, 23 and 31 to 33 fix
+wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, the other five with 01 to 30. Patches 31 to 33 do not change
+their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
@@ -50,11 +50,16 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    - `build/work/dead.py all 20 <folder>` lists instructions whose result is not needed: about 2% in the games.
 
    Open ideas:
+   - Patch 34 makes `play_pokey` of BattleZone slower, most sounds by 1 to 3%: shifts for `x * 35` need a second register, and there is
+     none free. GCC chooses before it assigns registers. Turning them back into a `muls` afterwards would help.
    - Checks if an address is in a range, `add.l #-16384,%d1 ; cmp.l #4095,%d1`, can be done with `lea` and `cmp.w` (10 places in Pheonix, a
      few cycles).
    - `-flto` works and the games play the same with it. The README has the numbers. It is not in use, the user decides that per game.
 
    Tried without success, do not start again:
+   - The real cost for 16 x 16 = 32 bit multiplications, as patch 34 has for 16 bit ones: shifts and additions of 32 bits were slower
+     for about 300 of 418 constants. Also the real cost of right shifts: Galaga got slower. `build/work/mul/mul.sh` and `cmp.py`
+     there measure all constants.
    - Places in low memory as extra registers. `$800.w` costs the same as `8(%sp)`, so it is at most 0.2%, measured with
      `build/work/d8.py`. The user dropped it, also for global variables.
    - `(%a0)+` for loops that read the next character first (16 places in the games, only when text is printed).
@@ -95,9 +100,9 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r34a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r35a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
-4. Make a new patch with `FILES=files34 bash build/work/mkpatch.sh 34-name build/work/hdr34` (`files34` is the list of changed files, `hdr34` the
+4. Make a new patch with `FILES=files35 bash build/work/mkpatch.sh 35-name build/work/hdr35` (`files35` is the list of changed files, `hdr35` the
    text at the start). It has to print `different: 0`. By hand: `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
 5. Ask the user before you install (`bench/rebuild.sh`), commit, push or rebuild the games. Other sessions build the games with
@@ -105,35 +110,35 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r33a` in it is
-the installed compiler, with patches 01 to 33, to compare with. Linux was last tested with `r30k` (01 to 30), the results are in `ex/repos/r30k-*`.
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r34c` in it is
+the installed compiler, with patches 01 to 34, to compare with. Linux was last tested with `r30k` (01 to 30), the results are in `ex/repos/r30k-*`.
 The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r34a`:
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r35a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r34a r33a 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr34a`. Use a new seed every time |
-| `bash build/work/chk.sh r34a r33a 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r34a -B$PWD/opt/r34a/` | Galaga in Hatari. `galdyn/r34a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r34a -B$PWD/build/work/opt/r34a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r34a` | Code of all games in `as/r34a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r33a` to see if a change affects the games |
-| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup32` | Which files of the games get other code from the installed compiler than from the one in `backup32`. All six games with their TT and Falcon versions, so it shows which to build again |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r34a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r34a $PWD/build/work/opt/w34a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `bash build/work/fullchk.sh r35a r34c 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr35a`. Use a new seed every time |
+| `bash build/work/chk.sh r35a r34c 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r35a -B$PWD/opt/r35a/` | Galaga in Hatari. `galdyn/r35a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r35a -B$PWD/build/work/opt/r35a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r35a` | Code of all games in `as/r35a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r34c` to see if a change affects the games |
+| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup33` | Which files of the games get other code from the installed compiler than from the one in `backup33`. All six games with their TT and Falcon versions, so it shows which to build again |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r35a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r35a $PWD/build/work/opt/w35a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 | `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, with `test2` both give 789 ok and 2 not ok, because of the configuration. Up to half an hour each |
 | `bash build/work/pr/new/ft.sh <gcc> 5000 100 <label>` | 100 programs of `fuzztypes.py` at five settings, much faster than `fuzz.sh`. `ftred.py` there makes a failing one smaller |
 | `cd build/work/pr/new; bash swrun.sh <gcc> 1 50` | Programs with big `switch` tables. Prints errors of the assembler (PR 104028) |
-| `bash build/work/pr/new/up16/all.sh r34a=$PWD/build/work/opt/w34a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
+| `bash build/work/pr/new/up16/all.sh r35a=$PWD/build/work/opt/w35a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r34a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r34a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r35a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpu3.sh r35a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w34a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w35a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
@@ -187,6 +192,9 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
 - **Moving an instruction to a way out of a loop** can make a new block between `jcc` and `dbra`. Then they no longer become one
   `dbcc`, and the loop is slower than before. The same when
   the block with the `jcc` is copied. `m68k_cannot_copy_insn_p` prevents that.
+- **Our emulator counts 2 cycles too few** for `add.l`, `and.l` and `adda.l` from register to register (8, it says 6), and for `muls.w`
+  by the constants that were tried. `build/work/timing/run.sh` compares 64 instructions with Motorola's table and with Hatari; all others
+  are right. An ST rounds every access to memory up to 4 cycles, so there `lsl.l #3` takes 16 and not 14.
 - **Measurements of Galaga** differ by up to 0.4% from run to run.
 
 ## Agreed with the user
@@ -205,7 +213,7 @@ To go back, `build/work/` has older compilers. The number is that of the last pa
 
 | Folder | Has the patches |
 |---|---|
-| `backup32`, `backup30` | 01 to 32, 30 |
+| `backup33`, `backup32`, `backup30` | 01 to 33, 32, 30 |
 | `backup29`, `backup28`, `backup27`, `backup26` | 01 to 29, 28, 27, 26 |
 | `backup24` | 01 to 24 |
 | `backup22`, `backup21`, `backup20` | 01 to 22, 21, 20 |
