@@ -1,13 +1,14 @@
 # Handover, 1 January 2027
 
 The compiler works and is installed in `toolchain/`, with patches 01 to 34, 36 and 37 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
-wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, the other five with 01 to 30. Patches 31 to 33 do not change
+wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, Tempest with all, the other four with 01 to 30. Patches 31 to 33 do not change
 their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, and 36 one loop each in Asteroids and
 BattleZone, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
 
-Patch 37 changes one file each in Galaga, Pheonix, StarWars, Tempest and the TT version of BattleZone. Tempest gets the most of it: `x * 32000`
-in 50 cycles in place of 76, in eight places. The games have not been built again with it. Qix is built with patches 01 to 34 and 36.
+Patch 37 changes one file each in Galaga, Pheonix, StarWars, Tempest and the TT version of BattleZone. In Tempest `x * 32000` takes
+50 cycles in place of 76, but it is done so rarely that a picture is only 16 cycles of 440,000 faster. Only Tempest was built again with it,
+and played in Hatari, all eight files. Qix is built with patches 01 to 34 and 36.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
@@ -32,7 +33,8 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 | Galaga | 01 to 32 | yes, 1,200 steps, memory the same as before |
 | Pheonix | 01 to 30 | yes, three seeds, plays the same. The TT version is not tested |
 | BattleZone | 01 to 30 | yes in Hatari, the user listened to the sound |
-| Asteroids, Tempest, StarWars | 01 to 30 | yes in Hatari on 1 January 2027, the user played them and they played well |
+| Tempest | 01 to 34, 36, 37 | yes, 16 runs the same as the 6502 for each of the four versions, and all eight files in Hatari |
+| Asteroids, StarWars | 01 to 30 | yes in Hatari on 1 January 2027, the user played them and they played well |
 
 ## Open work, in this order
 
