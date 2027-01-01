@@ -42,6 +42,7 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 |---|---|---|---|---|---|
 | 3 | `fix_truncdfsi2`, `hi2`, `qi2` (68040): the same with the two scratch registers of a conversion to an integer in memory | `p[i] = d;` with `int *p; double d;` | no, found by reading | fixed | no |
 | 13 | 68020 to 68060: clearing bit `n` of a byte in memory, with `n` of 8 or more, clears a bit in the memory **in front of** the byte. The combiner makes a bit-field of it, and `bfclr` takes any position. The byte should stay the same. In the original compiler it is a wrong bit in the byte itself (PR 126121); patch 22 fixed that and so uncovered this one | `*p &= ~(1 << n);` with `unsigned char *p` | yes, 68020, 68040, and GCC 17 of 27 December 2026 | fixed in patch 23 | no |
+| 19 | All CPUs with an FPU: a `float` in `fp0` or `fp1` that is kept over a call is saved with its 12 bytes (8 on ColdFire) and read back as a `float` from the last 4 of them, which is garbage. GCC thinks that a register can be read in any mode, as the 68k port does not define `TARGET_CAN_CHANGE_MODE_CLASS`. The pass "late combine" then does it | `fmove.x %fp1,-28(%fp)` and later `fmove.s -20(%fp),%fp0`. Needs more values than there are other FPU registers, as in `init_anim` of Actua Soccer | yes, 68030 and 68040, `-O2`, `-O3` and `-Os`, and ColdFire, also with the original GCC. The code is the same in GCC 17 | fixed in patch 33 | no |
 
 ## 3. Not a bug on Linux, but wrong for us
 
@@ -108,3 +109,4 @@ PR 127989 (`volatile` read with fewer bits than declared) does not happen on a 6
 ## Tests
 
 `bench/cpu/` has the tests: `cases.sh` for the compiler, `fpu.sh` for floating point. They run on every kind of 68k CPU in qemu.
+`fuzzfpu.sh` there runs random programs with many `float` and `double` values that are kept over calls. It finds bug 19 in about 1 of 3 programs.

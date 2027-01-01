@@ -1,0 +1,51 @@
+An FPU register cannot be read in another mode.
+
+A call-used FPU register is saved around a call in XFmode (DFmode on ColdFire).
+Late combine then replaced a use of the register as a float with the saved
+value, and took the last 4 bytes of it: simplify_subreg thinks that a part of
+the number is a part of the bytes.  But the FPU has every number in its widest
+format.  TARGET_CAN_CHANGE_MODE_CLASS says that now.
+
+Found with Actua Soccer for the Atari TT, in init_anim: a match gave other
+pictures than on a PC.  Affects all CPUs with an FPU.  GCC 17 has the same code.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -239,6 +239,7 @@
+ m68k_excess_precision (enum excess_precision_type);
+ static unsigned int m68k_hard_regno_nregs (unsigned int, machine_mode);
+ static bool m68k_hard_regno_mode_ok (unsigned int, machine_mode);
++static bool m68k_can_change_mode_class (machine_mode, machine_mode, reg_class_t);
+ static bool m68k_modes_tieable_p (machine_mode, machine_mode);
+ static machine_mode m68k_promote_function_mode (const_tree, machine_mode,
+ 						int *, const_tree, int);
+@@ -439,6 +440,8 @@
+ #undef TARGET_HARD_REGNO_MODE_OK
+ #define TARGET_HARD_REGNO_MODE_OK m68k_hard_regno_mode_ok
+ 
++#undef TARGET_CAN_CHANGE_MODE_CLASS
++#define TARGET_CAN_CHANGE_MODE_CLASS m68k_can_change_mode_class
+ #undef TARGET_MODES_TIEABLE_P
+ #define TARGET_MODES_TIEABLE_P m68k_modes_tieable_p
+ 
+@@ -6266,6 +6269,20 @@
+   return false;
+ }
+ 
++/* Implement TARGET_CAN_CHANGE_MODE_CLASS.  An FPU register has every number
++   in its widest format, so a value of another mode is not a part of the
++   bytes of the register.  Without this, a float that was saved around a call
++   in XFmode was read back as the last 4 bytes of it.  */
++
++static bool
++m68k_can_change_mode_class (machine_mode from, machine_mode to,
++			    reg_class_t rclass)
++{
++  return (GET_MODE_INNER (from) == GET_MODE_INNER (to)
++	  || !TARGET_HARD_FLOAT
++	  || !reg_classes_intersect_p (FP_REGS, rclass));
++}
++
+ /* Implement TARGET_MODES_TIEABLE_P.  */
+ 
+ static bool

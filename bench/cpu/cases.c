@@ -87,6 +87,15 @@ union parts { unsigned char b[8]; struct { ull lo : 32, y : 19, rest : 13; } a; 
 __attribute__((noipa)) unsigned parts(union parts *p, unsigned v) { p->b[6] = 209; p->a.y = v; p->b[5] = 39; return p->bf.x4; }
 __attribute__((noipa)) void halfzero(char *s) { int i; for (i = 0; i < 32; i++) s[i] = i < 8 ? 'B' : 0; }
 __attribute__((noipa)) int shorter(char *s, char *d) { halfzero(s); __builtin_memcpy(s, "AAAAAAAA", 8); __builtin_strcpy(d, "0123456789abcdefghijklmnopqrstuvwxyzABCD"); if (__builtin_strlen(d) != 40) return 1; __builtin_memcpy(d, s, 24); return __builtin_strlen(d); }
+#if defined __HAVE_68881__ || defined __mcffpu__
+/* A float in fp0 or fp1 that is kept over a call was read back from a part of its 12 bytes (patch 33) */
+NO float fromint(int a) { return a & 255; } NO int toint(double a) { return (int)a & 127; }
+#define RF(x) ((float)((int)(x) & 1023))
+NO int overcall(float *in, int n, float a, double b) {
+  float f0 = a, f2 = in[2] - a, f3 = in[3], f4 = a, f6 = in[6], f7 = in[7], f8 = a, f10 = in[10]; double d0 = in[0] + b, d1 = b; int i0 = 3, i1 = 14, j;
+  while (n--) for (j = 0; j < 4; j++) { i0 = ((int)d0 + i1) & 0xffff; f3 = d1; f7 = RF(fromint(i1) - d1); f2 = RF(f6 * in[1] - f8); f2 = RF(f8 + f4); i1 += toint(f10); }
+  return (int)f7; }
+#endif
 int main(void) {
   static ull v[4]; ull a, b; ll l, m[3], *lp; short h; int i, w[4]; short sh[4]; signed char c[4]; unsigned char u;
   a = 0x500000007ull; b = 0x1200000003ull; subhi(&a, &b); if (a != 0x200000007ull) return 1; addhi(&a, &b); if (a != 0x500000007ull) return 2;
@@ -114,6 +123,7 @@ int main(void) {
     x = 0; if (loopany((char *)&x, 2) != (45 * 65536 * 3 + 45) * 3 + 45 * 65536) return 37; }
   { static union parts x; static char s[32], d[41]; if (over() != 2) return 38; if (parts(&x, 0x30000) != 12) return 39; if (shorter(s, d) != 8) return 40; }
 #if defined __HAVE_68881__ || defined __mcffpu__
+  { static float in[16]; int i; for (i = 0; i < 16; i++) in[i] = i * 37 & 255; i = overcall(in, 3, 5, 6); if (i != 238) return 41; }
   if (!irq(handler) || vc != -85 || va != 4) return 18; if (!irq(handler2) || vc != -80 || va != 5) return 19;
 #endif
   (void)v; return 0; }

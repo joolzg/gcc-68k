@@ -61,6 +61,7 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 30 | The variable that is used most and has no register is now at `(%sp)`, the cheapest place on the stack, where GCC had the saved registers. Values are no longer calculated before a branch when that only costs registers, or splits `addq.l #1,8(%a1)`. CoreMark is 1.7% faster, the sound of BattleZone 1.8%, zlib and Doom 0.4% |
 | 31 | Wrong programs when memory is read with several types, and one of those reads is on a path that does not run (PR 128637, 128638, 128645), and when a loop reads one place in two ways (PR 127858). Two equal `switch` tables no longer end in "value out of range" (PR 104028). Smaller bugs (PR 126270, 128461, 129533). No speed change |
 | 32 | 33 fixes of the official GCC 16 branch since 16.2, and two of GCC 17. Ten of the bugs gave wrong programs on a 68000, for example comparisons of bit-fields that are put together, and loops over a constant string. Also a wrong `strlen` after the start of a string was overwritten (PR 129326). No speed change |
+| 33 | Wrong values with an FPU, 68020 to 68060 and ColdFire: a `float` that was kept over a call was sometimes read back from the wrong 4 bytes. Actua Soccer for the TT had it. Does not change code for a 68000 |
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
@@ -114,6 +115,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 |---|---|
 | `cases.sh gcc folder` | The bugs of the m68k part that were fixed |
 | `fpu.sh gcc folder` | `float`, `double` and `long double`, compared with exact results |
+| `fuzzfpu.sh gcc folder seed count` | Random programs with `float` and `double` values that are kept over calls, on the 68030, 68040 and ColdFire with an FPU |
 | `structs.sh gcc folder first last` | Random programs with arrays, unaligned structs and bit-fields in structs. The compiler of this computer gives the right results |
 | `torture.sh gcc folder results flags` | The execute tests of GCC. `CPUS="68000 68040"` takes only those CPUs |
 
