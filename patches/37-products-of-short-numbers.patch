@@ -1,0 +1,384 @@
+Products of a 16-bit number made with shifts and additions of 32 bits.
+
+The 68000 has no multiplication of 32 bits, so GCC makes the offset of tab[i]
+with shifts and additions, also when i has 16 bits and one muls.w is enough:
+
+	move.w 6(sp),d1			move.w 6(sp),d0
+	ext.l d1			muls.w #1000,d0
+	move.l d1,d0
+	lsl.l #5,d0		->
+	...
+
+A new pass before combine follows such steps back to the extended number.  It
+makes one muls.w or mulu.w of them if that is at least 4 cycles faster, or
+with -Os at least 6 bytes smaller.  Products that fit in 16 bits count as
+16-bit steps, because those are made from them later.
+
+Only for the 68000 and 68010.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -218,6 +218,7 @@
+ static rtl_opt_pass *make_pass_m68k_early_exit (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_free_regs (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_known_bits (gcc::context *);
++static rtl_opt_pass *make_pass_m68k_products (gcc::context *);
+ static rtl_opt_pass *make_pass_m68k_sums (gcc::context *);
+ static gimple_opt_pass *make_pass_m68k_bit_numbers (gcc::context *);
+ static void m68k_init_builtins (void);
+@@ -618,6 +619,8 @@
+ 		 "ce1", 1);
+   register_pass (make_pass_m68k_bit_numbers (g), PASS_POS_INSERT_AFTER,
+ 		 "optimized", 1);
++  register_pass (make_pass_m68k_products (g), PASS_POS_INSERT_BEFORE,
++		 "combine", 1);
+   register_pass (make_pass_m68k_sums (g), PASS_POS_INSERT_BEFORE,
+ 		 "ira", 1);
+   register_pass (make_pass_m68k_early_exit (g), PASS_POS_INSERT_BEFORE,
+@@ -13303,6 +13306,346 @@
+   return new pass_m68k_bit_numbers (ctxt);
+ }
+ 
++/* A pass that finds a multiplication by a constant in shifts and additions.
++   The 68000 has no multiplication of 32 bits, so GCC makes them for an index
++   of 16 bits too, when the product has 32.
++
++	ext.l d1			muls.w #288,d1
++	move.l d1,d0
++	lsl.l #3,d0		->
++	add.l d1,d0
++	lsl.l #5,d0
++
++   This is before combine, which puts the sign_extend in the
++   multiplication.  */
++
++namespace {
++
++const pass_data pass_data_m68k_products =
++{
++  RTL_PASS, "m68k_products", OPTGROUP_NONE, TV_NONE, 0, 0, 0, 0,
++  TODO_df_finish
++};
++
++class pass_m68k_products : public rtl_opt_pass
++{
++public:
++  pass_m68k_products (gcc::context *ctxt)
++    : rtl_opt_pass (pass_data_m68k_products, ctxt) {}
++  bool gate (function *) final override
++    { return optimize > 0 && TUNE_68000_10 && !TARGET_COLDFIRE; }
++  unsigned int execute (function *) final override;
++
++private:
++  bool factor (rtx, rtx_insn *, int, unsigned *);
++  bool factor_src (rtx, rtx_insn *, int, unsigned *);
++  bool unused_p (rtx);
++  static unsigned HOST_WIDE_INT limit (const_rtx, int);
++  static int step_cost (rtx_insn *, bool, bool);
++  bool replace (basic_block, rtx_insn *);
++
++  /* The extended value that is multiplied, and the steps to the product.  */
++  rtx m_base;
++  rtx_insn *m_extend;
++  auto_vec<rtx_insn *> m_steps;
++  /* Instructions that are not needed any more.  */
++  hash_set<rtx_insn *> m_dead;
++};
++
++/* If X, used in INSN, is a multiple of one extended value, set *N to the
++   factor and return true.  */
++
++bool
++pass_m68k_products::factor (rtx x, rtx_insn *insn, int depth, unsigned *n)
++{
++  if (!REG_P (x) || HARD_REGISTER_P (x) || GET_MODE (x) != SImode
++      || depth > 12 || DF_REG_DEF_COUNT (REGNO (x)) != 1)
++    return false;
++  df_ref ref = DF_REG_DEF_CHAIN (REGNO (x));
++  if (!DF_REF_INSN_INFO (ref))
++    return false;
++  rtx_insn *def = DF_REF_INSN (ref);
++  bool here = BLOCK_FOR_INSN (def) == BLOCK_FOR_INSN (insn);
++  /* In a loop it can be the value of the last round.  */
++  if (!NONJUMP_INSN_P (def) || GET_CODE (PATTERN (def)) != SET
++      || SET_DEST (PATTERN (def)) != x
++      || (here && DF_INSN_LUID (def) >= DF_INSN_LUID (insn)))
++    return false;
++
++  rtx src = SET_SRC (PATTERN (def));
++  if ((GET_CODE (src) == SIGN_EXTEND || GET_CODE (src) == ZERO_EXTEND)
++      && (GET_MODE (XEXP (src, 0)) == HImode
++	  || GET_MODE (XEXP (src, 0)) == QImode))
++    {
++      if (m_base && !rtx_equal_p (m_base, x))
++	return false;
++      m_base = x;
++      m_extend = def;
++      *n = 1;
++      return true;
++    }
++  if (!here || !factor_src (src, def, depth + 1, n))
++    return false;
++  if (!m_steps.contains (def))
++    m_steps.safe_push (def);
++  return true;
++}
++
++/* The same for the source SRC of INSN.  */
++
++bool
++pass_m68k_products::factor_src (rtx src, rtx_insn *insn, int depth,
++				unsigned *n)
++{
++  unsigned m;
++  switch (GET_CODE (src))
++    {
++    case REG:
++      return factor (src, insn, depth, n);
++    case NEG:
++      if (!factor (XEXP (src, 0), insn, depth, n))
++	return false;
++      *n = -*n;
++      return true;
++    case ASHIFT:
++      if (!CONST_INT_P (XEXP (src, 1))
++	  || !IN_RANGE (INTVAL (XEXP (src, 1)), 1, 31)
++	  || !factor (XEXP (src, 0), insn, depth, n))
++	return false;
++      *n <<= INTVAL (XEXP (src, 1));
++      return true;
++    case PLUS:
++    case MINUS:
++      if (!factor (XEXP (src, 0), insn, depth, n)
++	  || !factor (XEXP (src, 1), insn, depth, &m))
++	return false;
++      *n = GET_CODE (src) == PLUS ? *n + m : *n - m;
++      return true;
++    default:
++      return false;
++    }
++}
++
++/* True if only instructions in m_dead use the register X.  */
++
++bool
++pass_m68k_products::unused_p (rtx x)
++{
++  for (df_ref use = DF_REG_USE_CHAIN (REGNO (x)); use;
++       use = DF_REF_NEXT_REG (use))
++    if (!DF_REF_INSN_INFO (use)
++	|| (!DEBUG_INSN_P (DF_REF_INSN (use))
++	    && !m_dead.contains (DF_REF_INSN (use))))
++      return false;
++  return true;
++}
++
++/* The largest value that X can have, as an unsigned number.  This is only for
++   the cost.  */
++
++unsigned HOST_WIDE_INT
++pass_m68k_products::limit (const_rtx x, int depth)
++{
++  unsigned HOST_WIDE_INT most = GET_MODE_MASK (GET_MODE (x)), a = most, b;
++  if (CONST_INT_P (x))
++    return UINTVAL (x);
++  if (depth < 6)
++    switch (GET_CODE (x))
++      {
++      case REG:
++	if (!HARD_REGISTER_P (x) && DF_REG_DEF_COUNT (REGNO (x)) == 1
++	    && DF_REF_INSN_INFO (DF_REG_DEF_CHAIN (REGNO (x))))
++	  {
++	    rtx set = single_set (DF_REF_INSN (DF_REG_DEF_CHAIN (REGNO (x))));
++	    if (set && rtx_equal_p (SET_DEST (set), x))
++	      a = limit (SET_SRC (set), depth + 1);
++	  }
++	break;
++      case SUBREG:
++	if (!subreg_lowpart_p (x))
++	  break;
++	/* FALLTHRU */
++      case ZERO_EXTEND:
++	a = limit (XEXP (x, 0), depth + 1);
++	break;
++      case AND:
++	a = limit (XEXP (x, 0), depth + 1);
++	b = limit (XEXP (x, 1), depth + 1);
++	a = MIN (a, b);
++	break;
++      case PLUS:
++	a = limit (XEXP (x, 0), depth + 1);
++	b = limit (XEXP (x, 1), depth + 1);
++	a = a > most || b > most ? most : a + b;
++	break;
++      case ASHIFT:
++      case LSHIFTRT:
++	if (CONST_INT_P (XEXP (x, 1)) && IN_RANGE (INTVAL (XEXP (x, 1)), 0, 31))
++	  {
++	    a = limit (XEXP (x, 0), depth + 1) & 0xffffffff;
++	    a = (GET_CODE (x) == ASHIFT
++		 ? a << INTVAL (XEXP (x, 1)) : a >> INTVAL (XEXP (x, 1)));
++	  }
++	break;
++      default:
++	break;
++      }
++  return MIN (a, most);
++}
++
++/* The cycles, or the bytes if not SPEED, of a step on the 68000.  SHORT_P if
++   16 bits are enough for it.  */
++
++int
++pass_m68k_products::step_cost (rtx_insn *insn, bool speed, bool short_p)
++{
++  rtx src = SET_SRC (PATTERN (insn));
++  int cost = 0;
++  /* It needs a copy if its operand is used again.  */
++  bool copy = !REG_P (src) && !find_regno_note (insn, REG_DEAD,
++						REGNO (XEXP (src, 0)));
++  switch (GET_CODE (src))
++    {
++    case REG:
++      return 0;
++    case NEG:
++      cost = speed ? short_p ? 4 : 6 : 2;
++      break;
++    case PLUS:
++      if (find_regno_note (insn, REG_DEAD, REGNO (XEXP (src, 1))))
++	copy = false;
++      /* FALLTHRU */
++    case MINUS:
++      cost = speed ? short_p ? 4 : 8 : 2;
++      break;
++    case ASHIFT:
++      {
++	int n = INTVAL (XEXP (src, 1));
++	if (n >= 16)
++	  {
++	    /* swap and clr.w */
++	    cost = speed ? 8 : 4;
++	    n -= 16;
++	  }
++	if (n > 8)
++	  cost += speed ? 4 : 2;
++	if (n == 1)
++	  cost += speed ? short_p ? 4 : 8 : 2;
++	else if (n)
++	  cost += speed ? (short_p ? 6 : 8) + 2 * n : 2;
++	break;
++      }
++    default:
++      gcc_unreachable ();
++    }
++  return cost + (copy ? speed ? 4 : 2 : 0);
++}
++
++/* Make INSN one multiplication if it is the end of such steps, and that is
++   better.  */
++
++bool
++pass_m68k_products::replace (basic_block bb, rtx_insn *insn)
++{
++  unsigned n;
++  if (GET_CODE (PATTERN (insn)) != SET)
++    return false;
++  rtx dest = SET_DEST (PATTERN (insn)), src = SET_SRC (PATTERN (insn));
++  if (!REG_P (dest) || GET_MODE (dest) != SImode || REG_P (src))
++    return false;
++  m_base = NULL_RTX;
++  m_steps.truncate (0);
++  if (!factor_src (src, insn, 0, &n) || m_steps.is_empty ())
++    return false;
++
++  /* mulu or muls, and how many cycles more than 42.  */
++  rtx from = XEXP (SET_SRC (PATTERN (m_extend)), 0);
++  bool zero = GET_CODE (SET_SRC (PATTERN (m_extend))) == ZERO_EXTEND;
++  int more = INT_MAX;
++  rtx_code code = UNKNOWN;
++  if (zero && n <= 0xffff)
++    {
++      code = ZERO_EXTEND;
++      more = 2 * popcount_hwi (n);
++    }
++  if ((!zero || GET_MODE (from) == QImode)
++      && IN_RANGE ((int) n, -0x8000, 0x7fff)
++      && 2 * popcount_hwi ((n ^ (n << 1)) & 0xffff) < more)
++    {
++      code = SIGN_EXTEND;
++      more = 2 * popcount_hwi ((n ^ (n << 1)) & 0xffff);
++    }
++  if (code == UNKNOWN)
++    return false;
++
++  /* What goes away.  The steps are in the order in which they are done.  */
++  bool speed = optimize_bb_for_speed_p (bb);
++  /* A product of a small number often needs only 16 bits.  */
++  bool byte = GET_MODE (from) == QImode;
++  bool short_p = byte || (zero && limit (from, 0) * n <= 0xffff);
++  int before = step_cost (insn, speed, short_p), after = speed ? 42 + more : 4;
++  auto_vec<rtx_insn *> gone;
++  m_dead.add (insn);
++  for (int i = m_steps.length () - 1; i >= 0; i--)
++    if (unused_p (SET_DEST (PATTERN (m_steps[i]))))
++      {
++	before += step_cost (m_steps[i], speed, short_p);
++	m_dead.add (m_steps[i]);
++	gone.safe_push (m_steps[i]);
++      }
++  /* ext.l or moveq #0, or a copy for the multiplication.  A byte is still
++     extended.  */
++  if (BLOCK_FOR_INSN (m_extend) == bb && unused_p (m_base))
++    before += byte ? 0 : speed ? 4 : 2;
++  else
++    after += speed ? 4 : 2;
++  m_dead.remove (insn);
++
++  rtx x = gen_rtx_fmt_e (code, SImode, gen_lowpart (HImode, m_base));
++  x = gen_rtx_MULT (SImode, x, gen_int_mode (n, SImode));
++  if (before - after < (speed ? 4 : 6)
++      || !validate_change (insn, &SET_SRC (PATTERN (insn)), x, false))
++    {
++      for (rtx_insn *i : gone)
++	m_dead.remove (i);
++      return false;
++    }
++  remove_reg_equal_equiv_notes (insn);
++  df_insn_rescan (insn);
++  if (dump_file)
++    fprintf (dump_file, "insn %d is a multiplication by %d, %d -> %d %s\n",
++	     INSN_UID (insn), (int) n, before, after,
++	     speed ? "cycles" : "bytes");
++  return true;
++}
++
++unsigned int
++pass_m68k_products::execute (function *)
++{
++  basic_block bb;
++  rtx_insn *insn;
++  bool changed = false;
++  df_note_add_problem ();
++  df_analyze ();
++  m_dead.empty ();
++  FOR_EACH_BB_FN (bb, cfun)
++    FOR_BB_INSNS_REVERSE (bb, insn)
++      if (NONJUMP_INSN_P (insn) && !m_dead.contains (insn)
++	  && replace (bb, insn))
++	changed = true;
++  if (changed)
++    delete_trivially_dead_insns (get_insns (), max_reg_num ());
++  return 0;
++}
++
++} // anon namespace
++
++static rtl_opt_pass *
++make_pass_m68k_products (gcc::context *ctxt)
++{
++  return new pass_m68k_products (ctxt);
++}
++
+ namespace {
+ 
+ const pass_data pass_data_m68k_sums =

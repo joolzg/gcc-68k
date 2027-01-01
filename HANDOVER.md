@@ -1,10 +1,13 @@
 # Handover, 1 January 2027
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 34 and 36 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 34, 36 and 37 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
 wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, the other five with 01 to 30. Patches 31 to 33 do not change
 their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, and 36 one loop each in Asteroids and
 BattleZone, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
+
+Patch 37 changes one file each in Galaga, Pheonix, StarWars, Tempest and the TT version of BattleZone. Tempest gets the most of it: `x * 32000`
+in 50 cycles in place of 76, in eight places. The games have not been built again with it. Qix is built with patches 01 to 34 and 36.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
@@ -61,6 +64,7 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    - `-flto` works and the games play the same with it. The README has the numbers. It is not in use, the user decides that per game.
 
    Tried without success, do not start again:
+   - Only another cost for `muls.w` with `-Os`: it changes nothing, as GCC never makes a multiplication of shifts again. So patch 37 is a pass.
    - The real cost for 16 x 16 = 32 bit multiplications, as patch 34 has for 16 bit ones: shifts and additions of 32 bits were slower
      for about 300 of 418 constants. Also the real cost of right shifts: Galaga got slower. `build/work/mul/mul.sh` and `cmp.py`
      there measure all constants.
@@ -79,7 +83,8 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    The compiler is tested with it: that found bug 19 of BUGS.md, fixed in patch 33. Since then every picture is the same as on a PC.
    - `build/work/actua.sh <folder of m68k-linux-gnu-gcc>` does that for a 68030 and 68040 with FPU, with fixed point and float. Run it for every
      new patch. It sets the 68882 to single precision, as the TT version does. The game's own `test68k/test.sh` does not, so there pictures
-     differ with `-m68881` without a bug.
+     differ with `-m68881` without a bug. Its files are in `build/work/tmp`: in `/tmp`, which has a quota, scenes did not run and it still said
+     "0 differ". Now it says DID NOT RUN.
    - `atariTt/build.sh <folder>` makes the program for the TT, `atariTt/run.sh` starts it in Hatari. `-DTT_TIMING` writes times to `ACTUA.LOG`.
      The TT program itself has not been built and played with patch 33 yet.
    - Still to do: add its code to `allasm.py` and `cmpgames.py`, so that later patches are compared with it too.
@@ -104,9 +109,9 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r37a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r38a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
-4. Make a new patch with `FILES=files37 bash build/work/mkpatch.sh 37-name build/work/hdr37` (`files37` is the list of changed files, `hdr37` the
+4. Make a new patch with `FILES=files38 bash build/work/mkpatch.sh 38-name build/work/hdr38` (`files38` is the list of changed files, `hdr38` the
    text at the start). It has to print `different: 0`. By hand: `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
 5. Ask the user before you install (`bench/rebuild.sh`), commit, push or rebuild the games. Other sessions build the games with
@@ -114,40 +119,40 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r36c` in it is
-the installed compiler, with patches 01 to 34 and 36, to compare with. Linux was last booted with `r36c`, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r37e` in it is
+the installed compiler, with patches 01 to 34, 36 and 37, to compare with. Linux was last booted with `r37d`, which makes the same code, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
 The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r37a`:
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r38a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r37a r36c 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr37a`. Use a new seed every time |
-| `bash build/work/chk.sh r37a r36c 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r37a -B$PWD/opt/r37a/` | Galaga in Hatari. `galdyn/r37a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r37a -B$PWD/build/work/opt/r37a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r37a` | Code of all games in `as/r37a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r36c` to see if a change affects the games |
-| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup34` | Which files of the games get other code from the installed compiler than from the one in `backup34`. All six games with their TT and Falcon versions, so it shows which to build again |
+| `bash build/work/fullchk.sh r38a r37e 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr38a`. Use a new seed every time |
+| `bash build/work/chk.sh r38a r37e 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r38a -B$PWD/opt/r38a/` | Galaga in Hatari. `galdyn/r38a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r38a -B$PWD/build/work/opt/r38a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r38a` | Code of all games in `as/r38a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r37e` to see if a change affects the games |
+| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup36` | Which files of the games get other code from the installed compiler than from the one in `backup36`. All six games with their TT and Falcon versions, so it shows which to build again |
 | `bash bench/copytest.sh <gcc> build/baseline/bin/m68k-linux-gnu-gcc` | Copies that test the value (patch 36). 0 wrong, and not 0 copies. Not in `fullchk.sh` |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r37a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r37a $PWD/build/work/opt/w37a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r38a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r38a $PWD/build/work/opt/w38a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 | `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, with `test2` both give 789 ok and 2 not ok, because of the configuration. Up to half an hour each |
 | `bash build/work/pr/new/ft.sh <gcc> 5000 100 <label>` | 100 programs of `fuzztypes.py` at five settings, much faster than `fuzz.sh`. `ftred.py` there makes a failing one smaller |
 | `cd build/work/pr/new; bash swrun.sh <gcc> 1 50` | Programs with big `switch` tables. Prints errors of the assembler (PR 104028) |
-| `bash build/work/pr/new/up16/all.sh r37a=$PWD/build/work/opt/w37a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
+| `bash build/work/pr/new/up16/all.sh r38a=$PWD/build/work/opt/w38a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r37a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r37a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r38a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpu3.sh r38a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w37a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w38a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
-Run `fuzz.sh` with all nine generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py`, `fuzzvars.py` and `fuzztypes.py`.
+Run `fuzz.sh` with all ten generators: without `GEN`, and with `GEN=` `fuzz64.py`, `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py`, `fuzzvars.py`, `fuzzprod.py` and `fuzztypes.py`.
 All of them have to give 0 differences. They also test `-O1`, where fewer passes run after ours: a mistake there only showed at that level.
 
 ## What went wrong before
@@ -160,7 +165,7 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
   run at the same time hit their time limits.
 - **Random programs only test what they contain.** `fuzz.py` used the early exit of patch 14 once in 987 functions. When you
   add an optimization, count how often the tests use it. If that is rare, write a generator for it, as `fuzz64.py`,
-  `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py` and `fuzzvars.py`. The original GCC has to agree with itself on every new generator first.
+  `fuzzexit.py`, `fuzzcopy.py`, `fuzzfind.py`, `fuzzbits.py`, `fuzzloop.py`, `fuzzvars.py` and `fuzzprod.py`. The original GCC has to agree with itself on every new generator first.
 - **Ideas that did not work, for patch 28.** Putting the address of a table in a register before a loop (`add.l #table,%a0`) must not be
   done before registers are assigned: it pushes other values on the stack. Afterwards the pass for free registers does it already. And a
   second counter in a loop (`subq.b #1,%d3 ; dbra %d0`) looks useless in Galaga, but another copy of the loop needs it.
@@ -221,6 +226,7 @@ To go back, `build/work/` has older compilers. The number is that of the last pa
 
 | Folder | Has the patches |
 |---|---|
+| `backup36` | 01 to 34 and 36 |
 | `backup34`, `backup33`, `backup32`, `backup30` | 01 to 34, 33, 32, 30 |
 | `backup29`, `backup28`, `backup27`, `backup26` | 01 to 29, 28, 27, 26 |
 | `backup24` | 01 to 24 |
