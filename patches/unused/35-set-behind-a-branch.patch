@@ -1,0 +1,50 @@
+Set a register behind a branch also if the other way only returns.
+
+m68k_sink_block moves an instruction behind a conditional jump if only one
+way needs its result.  It did not do so if that way was a shared "rts", as it
+expected a jump there.  But a block that only returns is copied later, so
+there is no jump.
+
+  int16_t f (int16_t x, int16_t y) { if (x != y) return 0; g (); return 1; }
+
+Saves the 4 cycles of a clr.w if x == y.
+
+NOT IN USE.  It works, but changes nothing in the six games, CoreMark, zlib
+and Doom, and one of 1,570 tests of GCC.  Not fully tested: no random program
+has such functions, so that needs a generator first.  Made for a source with
+patches 01 to 34.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -15405,6 +15405,21 @@
+   return false;
+ }
+ 
++/* Return true if BB only returns.  Later it is copied to where a jump to it
++   would be.  */
++
++static bool
++m68k_only_returns_p (basic_block bb)
++{
++  rtx_insn *insn;
++  FOR_BB_INSNS (bb, insn)
++    if (NONDEBUG_INSN_P (insn) && GET_CODE (PATTERN (insn)) != USE
++	&& !(GET_CODE (PATTERN (insn)) == UNSPEC_VOLATILE
++	     && XINT (PATTERN (insn), 1) == UNSPECV_BLOCKAGE))
++      return ANY_RETURN_P (PATTERN (insn));
++  return false;
++}
++
+ /* Move what is possible out of BB.  Return true if something changed.  */
+ 
+ static bool
+@@ -15507,7 +15522,8 @@
+       if (step)
+ 	cost += ADDRESS_REG_P (y) ? 100 : IN_RANGE (step, -8, 8) ? 200 : 400;
+       if (!single_pred_p (ways[way]->dest)
+-	  && !(ways[way]->flags & EDGE_FALLTHRU))
++	  && !(ways[way]->flags & EDGE_FALLTHRU)
++	  && !m68k_only_returns_p (ways[way]->dest))
+ 	cost += 300;
+       if (cost > 100 && cost * percent[way] > 90 * 100)
+ 	continue;

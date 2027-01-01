@@ -14,13 +14,13 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 
 | Program | Our GCC | Original GCC | Difference | rg-cc 0.12.59 | Difference |
 |---|--:|--:|--:|--:|--:|
-| CoreMark, 10 rounds | 26,986,362 | 32,084,930 | -15.9% | 30,996,514 | -12.9% |
-| zlib, compressing 100,000 bytes | 173,533,396 | 220,535,416 | -21.3% | 233,696,134 | -25.7% |
-| zlib, decompressing them | 17,667,566 | 20,540,006 | -14.0% | 20,644,696 | -14.4% |
-| Doom8088ST, 128 pictures | 324,833,336 | 385,667,496 | -15.8% | 378,854,986 | -14.3% |
+| CoreMark, 10 rounds | 27,408,824 | 32,646,592 | -16.0% | 31,154,728 | -12.0% |
+| zlib, compressing 100,000 bytes | 179,134,594 | 229,460,122 | -21.9% | 240,130,052 | -25.4% |
+| zlib, decompressing them | 18,697,012 | 21,417,646 | -12.7% | 21,459,252 | -12.9% |
+| Doom8088ST, 128 pictures | 326,306,002 | 393,302,534 | -17.0% | 378,977,356 | -13.9% |
 
-In the games: the C code of Galaga takes about 53,100 cycles per game step (59,279 with the original GCC), Pheonix 10,012 to 10,215
-(11,720 to 12,005), the sound of BattleZone 2,811 (3,552). [README.md](README.md) has the sizes too. To measure the original again, use
+In the games: the C code of Galaga takes about 53,100 cycles per game step (59,279 with the original GCC), Pheonix 10,042 to 10,244
+(11,785 to 12,066), the sound of BattleZone 2,811 (3,560). [README.md](README.md) has the sizes too. To measure the original again, use
 the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/opt/orig/`; `opt/inst/` is the installed compiler.
 
 | Game | Built with patches | Tested by running |
@@ -50,6 +50,8 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    - `build/work/dead.py all 20 <folder>` lists instructions whose result is not needed: about 2% in the games.
 
    Open ideas:
+   - `patches/unused/35-set-behind-a-branch.patch` works, but helps only small functions that check something and return 0 or 1: 4 cycles.
+     The user wants to keep it, not in use. Test it together with the next change of `m68k_sink_block`, with a generator for such functions.
    - Patch 34 makes `play_pokey` of BattleZone slower, most sounds by 1 to 3%: shifts for `x * 35` need a second register, and there is
      none free. GCC chooses before it assigns registers. Turning them back into a `muls` afterwards would help.
    - Checks if an address is in a range, `add.l #-16384,%d1 ; cmp.l #4095,%d1`, can be done with `lea` and `cmp.w` (10 places in Pheonix, a
@@ -192,9 +194,12 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
 - **Moving an instruction to a way out of a loop** can make a new block between `jcc` and `dbra`. Then they no longer become one
   `dbcc`, and the loop is slower than before. The same when
   the block with the `jcc` is copied. `m68k_cannot_copy_insn_p` prevents that.
-- **Our emulator counts 2 cycles too few** for `add.l`, `and.l` and `adda.l` from register to register (8, it says 6), and for `muls.w`
-  by the constants that were tried. `build/work/timing/run.sh` compares 64 instructions with Motorola's table and with Hatari; all others
-  are right. An ST rounds every access to memory up to 4 cycles, so there `lsl.l #3` takes 16 and not 14.
+- **Our emulator had wrong times** until 1 January 2027: 2 cycles too few for `add.l`, `sub.l`, `and.l` and `or.l` between registers and most
+  `muls`, 4 too few for `addq.w #1,%a0`, and every division as slow as the slowest. `bench/emulator-times.patch` corrects that in our copy of
+  Musashi, `bench.sh` applies it. Cycles from before are 0 to 6% lower, the differences between compilers about the same. Do not compare old
+  numbers with new ones. The old programs are in `build/work/emu-old`.
+- **To check times of instructions:** `build/work/timing/run.sh` and `run2.sh` compare the emulator with Motorola's table and with Hatari, 672
+  instructions. An ST rounds most of them up to 4 cycles, so there `lsl.l #3` takes 16 and not 14. Our emulator does not do that.
 - **Measurements of Galaga** differ by up to 0.4% from run to run.
 
 ## Agreed with the user

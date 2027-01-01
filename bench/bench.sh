@@ -6,6 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); ST=${ST:-$HOME/Projects/AtariSt}; M=$ST/Mus
 mkdir -p "$OUT/musashi"
 if [[ ! -x $OUT/run ]]; then
   cp -r "$M"/*.[ch] "$M/softfloat" "$OUT/musashi/"
+  patch -s -d "$OUT/musashi" -p1 < "$HERE/emulator-times.patch"  # times of the 68000 that are wrong in Musashi
   (cd "$OUT/musashi"; gcc -w -o m68kmake m68kmake.c; ./m68kmake >/dev/null
    gcc -w -O2 -I. -o "$OUT/run" "$HERE/run.c" m68kcpu.c m68kops.c m68kdasm.c softfloat/softfloat.c -lm)
 fi

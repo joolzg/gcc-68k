@@ -9,19 +9,19 @@ Builds `m68k-linux-gnu-gcc` 16.2.0 (C and C++) with optimizations for the 68000,
 ## What it brings
 
 Compared with the original GCC 16.2.0 (with patches 01 and 02, it does not work for a 68000 without them), at `-O2`, measured on
-1 January 2027 with all 30 patches. Cycles on an emulated 68000 without the wait states of the ST, only Galaga has them.
+1 January 2027 with patches 01 to 34. Cycles on an emulated 68000 without the wait states of the ST, only Galaga has them.
 
 | Program | Original, cycles | Ours, cycles | Time | Original, bytes | Ours, bytes | Size |
 |---|--:|--:|--:|--:|--:|--:|
-| zlib, compressing 100,000 bytes | 220,535,416 | 173,533,396 | -21% | 53,981 | 49,925 | -8% |
-| zlib, decompressing them | 20,540,006 | 17,667,566 | -14% | | | |
-| Sound of BattleZone | 3,552 | 2,811 | -21% | | | |
-| CoreMark, 10 rounds | 32,084,930 | 26,986,362 | -16% | 13,000 | 10,874 | -16% |
-| Doom8088ST, 128 pictures | 385,667,496 | 324,833,336 | -16% | 149,142 | 138,262 | -7% |
-| Pheonix, C code per step | 12,005 | 10,215 | -15% | 63,172 | 52,872 | -16% |
-| Galaga, C code per step | 59,279 | 53,233 | -10% | 68,534 | 53,894 | -21% |
+| zlib, compressing 100,000 bytes | 229,460,122 | 179,134,594 | -22% | 53,981 | 49,925 | -8% |
+| zlib, decompressing them | 21,417,646 | 18,697,012 | -13% | | | |
+| Sound of BattleZone | 3,560 | 2,811 | -21% | | | |
+| CoreMark, 10 rounds | 32,646,592 | 27,408,824 | -16% | 13,000 | 10,874 | -16% |
+| Doom8088ST, 128 pictures | 393,302,534 | 326,306,002 | -17% | 149,142 | 138,312 | -7% |
+| Pheonix, C code per step | 12,066 | 10,244 | -15% | 63,172 | 52,780 | -16% |
+| Galaga, C code per step | 59,280 | 53,054 | -11% | 68,534 | 53,864 | -21% |
 
-The slowest step of Pheonix went from 216,420 to 144,694 cycles. The C code of Tempest is 14% smaller, of BattleZone 12%, of
+The slowest step of Pheonix went from 216,456 to 144,758 cycles. The C code of Tempest is 13% smaller, of BattleZone 12%, of
 Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 
 ## The patches
@@ -63,6 +63,8 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 32 | 33 fixes of the official GCC 16 branch since 16.2, and two of GCC 17. Ten of the bugs gave wrong programs on a 68000, for example comparisons of bit-fields that are put together, and loops over a constant string. Also a wrong `strlen` after the start of a string was overwritten (PR 129326). No speed change |
 | 33 | Wrong values with an FPU, 68020 to 68060 and ColdFire: a `float` that was kept over a call was sometimes read back from the wrong 4 bytes. Actua Soccer for the TT had it. Does not change code for a 68000 |
 | 34 | 16 bit multiplication by a constant on the 68000 and 68010: `x * 40` is done with shifts and additions where that is faster, 32 cycles in place of 50. Not with `-Os`. Hardly changes the speed of the games, CoreMark, zlib and Doom |
+
+`patches/unused/` has patches that work but are not worth it yet. `build.sh` does not apply them.
 
 Build programs again that were made without patches 15 to 17 and 22, or with another GCC 15 or 16, mainly if they copy to a fixed
 address or have arrays of `long long`. They can be wrong without any warning.
