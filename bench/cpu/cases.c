@@ -67,6 +67,26 @@ NO static int irq(void (*h)(void)) {
   __asm__ volatile("" : : "f"(keep));
   return before == after && keep == 7.5 && (after & 0x0c000000) == 0; }
 #endif
+/* PR 128637, 128638, 128645: a load on a path that does not run has another type than the memory */
+typedef int __attribute__((may_alias)) any32; typedef short __attribute__((may_alias)) any16; struct two { short a, b; }; int never; float fsink;
+__attribute__((noipa)) long part(unsigned char *b, unsigned char *w, long z) { __builtin_memset(b, 0, 4); *(long *)w = z; b[2] = 1; if (never) fsink = *(float *)b; return *(long *)b; }
+__attribute__((noipa)) int mixed(char *p, char *w, int c1, int c4) { int s = 0; if (c4) { s = *(any16 *)p; *(any32 *)p = 0; s = s * 3 + *(short *)p; } *(float *)w = 25; if (c1) { s = s * 3 + ((struct two *)p)->a; s = s * 3 + *(long *)p; } return s * 3 + *(any16 *)p; }
+__attribute__((noipa)) long spec(char *b, int o, int m, int k) { *(long *)b = 1; if (m) *(float *)(b + o) = 5; else *(long *)b = 2; if (k) return *(float *)b; return *(long *)b; }
+__attribute__((noipa)) int conv(char *p, char *q, int c0, int c1, int c2) { int s = 0; union { float f; int i; } u;
+  if (c1) { u.f = *(float *)p; s = u.i; *(any32 *)q = 14; } *(int *)q = 59;
+  if (c1) { if (c0) { s += ((struct two *)p)->a; *(unsigned char *)(q + 3) = 15; u.f = *(float *)p; s = s * 3 + u.i; } if (c2) { u.f = *(float *)p; s = s * 3 + u.i; *(short *)p = 87; } s = s * 3 + *(int *)p; } return s; }
+/* Moving loads and stores out of loops: PR 127858, 128461, and a store that may alias everything after one that does not */
+struct lnode { struct lnode *prev, *next; }; struct owner { int id; struct lnode list; };
+__attribute__((noipa)) int stale(struct owner *o, struct lnode *l, struct lnode *v, int n) { struct lnode **field = &o->list.prev; int s = 0, i; for (i = 0; i < n; i++) { struct lnode *b = o->list.prev; l->prev = &v[i]; if (b == *field) s++; } return s; }
+struct __attribute__((scalar_storage_order("little-endian"))) lit { short a; }; struct lit lits[2]; int one = 1;
+__attribute__((noipa)) int order(void) { int i, x = 0; lits[1].a = 2; for (i = 0; i < one; i++) { x = lits[1].a; (&lits[0])[1].a = 0; } return x; }
+__attribute__((noipa)) int loopany(char *p, int n) { int i, s = 0; for (i = 0; i < n; i++) { s = s * 3 + ((struct two *)p)->a; *(any16 *)p = 45; s = s * 3 + *(int *)p; } return s; }
+/* A loop over a constant string (PR 127966), bit-fields set in parts (PR 128322), and a string that is overwritten with a shorter one (PR 129326) */
+__attribute__((noipa)) int over(void) { int i = 0; while (((unsigned char *)"\x80\x80")[i] == 128) i++; return i; }
+union parts { unsigned char b[8]; struct { ull lo : 32, y : 19, rest : 13; } a; struct { ull x0 : 4, x1 : 8, x2 : 31, x3 : 3, x4 : 4, x5 : 14; } bf; };
+__attribute__((noipa)) unsigned parts(union parts *p, unsigned v) { p->b[6] = 209; p->a.y = v; p->b[5] = 39; return p->bf.x4; }
+__attribute__((noipa)) void halfzero(char *s) { int i; for (i = 0; i < 32; i++) s[i] = i < 8 ? 'B' : 0; }
+__attribute__((noipa)) int shorter(char *s, char *d) { halfzero(s); __builtin_memcpy(s, "AAAAAAAA", 8); __builtin_strcpy(d, "0123456789abcdefghijklmnopqrstuvwxyzABCD"); if (__builtin_strlen(d) != 40) return 1; __builtin_memcpy(d, s, 24); return __builtin_strlen(d); }
 int main(void) {
   static ull v[4]; ull a, b; ll l, m[3], *lp; short h; int i, w[4]; short sh[4]; signed char c[4]; unsigned char u;
   a = 0x500000007ull; b = 0x1200000003ull; subhi(&a, &b); if (a != 0x200000007ull) return 1; addhi(&a, &b); if (a != 0x500000007ull) return 2;
@@ -88,6 +108,11 @@ int main(void) {
     u = 0xf5; clrlt8(&u, i); if (u != (i < 8 ? 0xf5 & ~(1 << i) : 0xf5)) return 27; u = 0xf5; clrlt9(&u, i); if (u != (i < 8 ? 0xf5 & ~(1 << i) : 0xf5)) return 28; u = 0x24; setneg(&u, i - 4); if (u != (i >= 4 ? 0x24 | 1 << (i - 4) : 0x24)) return 29; }
   { unsigned char q[8] = { 1, 0, 0, 7, 0, 9, 0, 1 }; u = 2; setall(&u, q); if (u != 0xab) return 30; }
   i = isknown(); if (i < 1 || i > 3) return 22; i = isknown2(); if (i < 1 || i > 2) return 23;
+  { static ll x; char *p = (char *)&x; if (part((void *)p, (void *)p, 0x50007) != 0x50107) return 31; x = 0; if (mixed(p, p, 0, 1) != 0x41c8) return 32;
+    if (spec(p, 0, 1, 1) != 5) return 33; *(any32 *)p = 5; if (conv(p, p, 0, 1, 0) != 5 * 3 + 59) return 34; }
+  { static struct owner o; static struct lnode nv[4]; static int x; if (stale(&o, &o.list, nv, 4)) return 35; if (order() != 2) return 36;
+    x = 0; if (loopany((char *)&x, 2) != (45 * 65536 * 3 + 45) * 3 + 45 * 65536) return 37; }
+  { static union parts x; static char s[32], d[41]; if (over() != 2) return 38; if (parts(&x, 0x30000) != 12) return 39; if (shorter(s, d) != 8) return 40; }
 #if defined __HAVE_68881__ || defined __mcffpu__
   if (!irq(handler) || vc != -85 || va != 4) return 18; if (!irq(handler2) || vc != -80 || va != 5) return 19;
 #endif

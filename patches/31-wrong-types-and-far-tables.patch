@@ -1,0 +1,540 @@
+Loads with the wrong type on a path that does not run, and far jump tables.
+
+What the type of a load says about the stores in front of it is only true if
+the load runs.  GCC also used it for other loads of the same memory, and then
+skipped a store.
+- PR 128637: a value put together from several stores is not remembered for
+  loads with other types.  The fix of GCC 17.
+- PR 128638: no PRE for a value that is loaded with several types.
+- PR 128645: partial PRE (-O3) leaves out loads through a pointer, and what is
+  computed from them.  A declared variable always has its type, so it may stay.
+For the last two GCC has no fix yet.
+
+PR 127858, 128461: loads and stores moved out of loops, when a place is read in
+two ways.  The fixes of GCC 16.3 and 17.
+
+PR 104028: when two equal jump tables became one, the instruction that reads the
+table could be more than 127 bytes away ("value out of range").  Now it moves
+together with the jump, or the tables stay apart.
+
+PR 126270: ext-dce left notes that a copy of a changed register is extended.
+PR 129533: C++, a constant loop that is left with return skipped a destructor.
+A part of the fix of GCC 17.
+
+--- a/gcc/cfgcleanup.cc
++++ b/gcc/cfgcleanup.cc
+@@ -1919,6 +1919,28 @@
+           && LABEL_PRESERVE_P (block_label (bb)));
+ }
+ 
++/* SRC1 and SRC2 end in a jump through equal tables of offsets, LABEL1 and
++   LABEL2.  Only the insns of SRC1 from NEWPOS1 on will use the table of SRC2.
++   Return true if another insn uses LABEL1: it would read the table of SRC2 from
++   where it is now, and that can be too far away.  PR 104028.  */
++
++static bool
++table_used_elsewhere_p (basic_block src1, rtx_insn *newpos1, rtx label1)
++{
++  bool in_tail = false;
++  for (rtx_insn *insn = get_insns (); insn; insn = NEXT_INSN (insn))
++    {
++      if (insn == newpos1)
++	in_tail = true;
++      if (!in_tail && NONDEBUG_INSN_P (insn)
++	  && rtx_referenced_p (label1, PATTERN (insn)))
++	return true;
++      if (insn == BB_END (src1))
++	in_tail = false;
++    }
++  return false;
++}
++
+ /* E1 and E2 are edges with the same destination block.  Search their
+    predecessors for common code.  If found, redirect control flow from
+    (maybe the middle of) E1->SRC to (maybe the middle of) E2->SRC (dir_forward),
+@@ -1981,9 +2003,31 @@
+   if (!outgoing_edges_match (mode, src1, src2))
+     return false;
+ 
++  /* The insns that read a table of offsets are only equal when they name the
++     same table.  */
++  rtx_insn *tlabel1 = NULL, *tlabel2 = NULL, *tinsn;
++  rtx_jump_table_data *ttable1, *ttable2;
++  bool tables = (tablejump_p (BB_END (src1), &tlabel1, &ttable1)
++		 && tablejump_p (BB_END (src2), &tlabel2, &ttable2)
++		 && tlabel1 != tlabel2
++		 && GET_CODE (PATTERN (ttable1)) == ADDR_DIFF_VEC);
++  auto_vec<rtx_insn *> tinsns;
++  if (tables)
++    FOR_BB_INSNS (src1, tinsn)
++      if (NONDEBUG_INSN_P (tinsn) && tinsn != BB_END (src1)
++	  && rtx_referenced_p (tlabel1, PATTERN (tinsn))
++	  && !rtx_referenced_p (tlabel2, PATTERN (tinsn)))
++	{
++	  replace_label_in_insn (tinsn, tlabel1, tlabel2, false);
++	  tinsns.safe_push (tinsn);
++	}
++
+   /* ... and part the second.  */
+   nmatch = flow_find_cross_jump (src1, src2, &newpos1, &newpos2, &dir);
+ 
++  for (rtx_insn *i : tinsns)
++    replace_label_in_insn (i, tlabel2, tlabel1, false);
++
+   osrc1 = src1;
+   osrc2 = src2;
+   if (newpos1 != NULL_RTX)
+@@ -2012,6 +2056,12 @@
+       && (newpos1 != BB_HEAD (src1)))
+     return false;
+ 
++  if (tables
++      && (src1 != osrc1
++	  || table_used_elsewhere_p (src1, newpos1,
++				     dir == dir_backward ? tlabel2 : tlabel1)))
++    return false;
++
+   /* Avoid deleting preserve label when redirecting ABNORMAL edges.  */
+   if (block_has_preserve_label (e1->dest)
+       && (e1->flags & EDGE_ABNORMAL))
+--- a/gcc/cp/constexpr.cc
++++ b/gcc/cp/constexpr.cc
+@@ -8686,6 +8686,9 @@
+   return r;
+ }
+ 
++static tree merge_jump_target (location_t, const constexpr_ctx *, tree,
++			       bool *, tree *, tree);
++
+ /* Evaluate a LOOP_EXPR for side-effects.  Handles break and return
+    semantics; continue semantics are covered by cxx_eval_statement_list.  */
+ 
+@@ -8747,9 +8750,12 @@
+ 	    s = CLEANUP_BODY (s);
+ 	  }
+ 	tree c;
++	tree jmp_target = NULL_TREE;
+ 	FOR_EACH_VEC_ELT_REVERSE (cleanups, i, c)
+ 	  cxx_eval_constant_expression (ctx, c, vc_discard, non_constant_p,
+-					overflow_p, jump_target);
++					overflow_p, &jmp_target);
++	merge_jump_target (cp_expr_loc_or_input_loc (t), ctx, NULL_TREE,
++			   non_constant_p, jump_target, jmp_target);
+       }
+     if (cond_prep)
+       for (tree decl = BIND_EXPR_VARS (cond_prep);
+--- a/gcc/ext-dce.cc
++++ b/gcc/ext-dce.cc
+@@ -1221,6 +1221,16 @@
+       if (!NONDEBUG_INSN_P (insn))
+ 	continue;
+ 
++      /* A note can say that a copy of such a pseudo is an extended value, and
++	 combine believes it.  PR 126270.  */
++      df_ref def;
++      FOR_EACH_INSN_DEF (def, insn)
++	if (bitmap_bit_p (changed_pseudos, DF_REF_REGNO (def)))
++	  {
++	    remove_reg_equal_equiv_notes (insn, false);
++	    break;
++	  }
++
+       rtx pat = PATTERN (insn);
+       subrtx_var_iterator::array_type array;
+       FOR_EACH_SUBRTX_VAR (iter, array, pat, NONCONST)
+--- a/gcc/tree-ssa-pre.cc
++++ b/gcc/tree-ssa-pre.cc
+@@ -452,6 +452,8 @@
+   return result;
+ }
+ 
++static void note_load_types (unsigned int, vn_reference_t);
++
+ /* Given an REFERENCE, get or create a pre_expr to represent it.  Assign
+    VALUE_ID to it or allocate a new value-id if it is zero.  Record
+    LOC as the original location of the expression.  If MOVE_OPERANDS
+@@ -476,6 +478,8 @@
+     {
+       if (move_operands)
+ 	reference->operands.release ();
++      /* The alias sets are not compared.  */
++      note_load_types (expression_for_id (result_id)->value_id, reference);
+       return expression_for_id (result_id);
+     }
+ 
+@@ -514,6 +518,46 @@
+    one of kind CONSTANT.  */
+ static vec<pre_expr> constant_value_expressions;
+ 
++/* The alias sets of the loads that have a value, by value id.  Loads of the
++   same memory state have the same value, also with different types.  But what
++   the type of a load says about the stores in front of it is only true on the
++   paths where that load runs.  PRE puts the expressions of several paths in one
++   set, so it must not use a value whose loads have several alias sets.
++   PR 128638.  */
++struct load_types
++{
++  alias_set_type set, base_set;
++  bool seen, mixed;
++};
++static vec<load_types> value_load_types;
++
++static void
++note_load_types (unsigned int v, vn_reference_t ref)
++{
++  if (value_id_constant_p (v) || !ref->vuse)
++    return;
++  if (v >= value_load_types.length ())
++    value_load_types.safe_grow_cleared (v + 1);
++  load_types &l = value_load_types[v];
++  if (!l.seen)
++    {
++      l.seen = true;
++      l.set = ref->set;
++      l.base_set = ref->base_set;
++    }
++  else if (l.set != ref->set || l.base_set != ref->base_set)
++    l.mixed = true;
++}
++
++/* Return true if the loads with value V have several alias sets.  */
++
++static bool
++mixed_load_types_p (unsigned int v)
++{
++  return (flag_strict_aliasing && !value_id_constant_p (v)
++	  && v < value_load_types.length () && value_load_types[v].mixed);
++}
++
+ 
+ /* This structure is used to keep track of statistics on what
+    optimization PRE was able to perform.  */
+@@ -733,6 +777,8 @@
+ 	  value_expressions[v] = set;
+ 	}
+       bitmap_set_bit (set, get_expression_id (e));
++      if (e->kind == REFERENCE)
++	note_load_types (v, PRE_EXPR_REFERENCE (e));
+     }
+ }
+ 
+@@ -1668,6 +1714,8 @@
+     case REFERENCE:
+       {
+ 	vn_reference_t ref = PRE_EXPR_REFERENCE (expr);
++	if (ref->vuse && mixed_load_types_p (get_expr_value_id (expr)))
++	  return NULL;
+ 	vec<vn_reference_op_s> operands = ref->operands;
+ 	tree vuse = ref->vuse;
+ 	tree newvuse = vuse;
+@@ -3552,6 +3600,10 @@
+ 	  bool do_insertion = false;
+ 
+ 	  val = get_expr_value_id (expr);
++	  if (expr->kind == REFERENCE
++	      && PRE_EXPR_REFERENCE (expr)->vuse
++	      && mixed_load_types_p (val))
++	    continue;
+ 	  if (bitmap_set_contains_value (PHI_GEN (block), val))
+ 	    continue;
+ 	  if (bitmap_set_contains_value (AVAIL_OUT (dom), val))
+@@ -3718,6 +3770,73 @@
+ }
+ 
+ 
++/* Return true if the memory that REF reads can have another type at another
++   time.  A declared variable that is read with its own type always has it.  */
++
++static bool
++type_may_change_p (vn_reference_t ref)
++{
++  if (!flag_strict_aliasing || !ref->vuse || ref->set == 0)
++    return false;
++  tree base = NULL_TREE;
++  if (!ref->operands.is_empty ())
++    {
++      vn_reference_op_t last = &ref->operands.last ();
++      if (last->opcode == ADDR_EXPR)
++	base = TREE_OPERAND (last->op0, 0);
++      else if (DECL_P (last->op0 ? last->op0 : error_mark_node))
++	base = last->op0;
++    }
++  return !(base && VAR_P (base)
++	   && ref->base_set == get_alias_set (TREE_TYPE (base)));
++}
++
++/* Return true if EXPR, partially anticipated in BLOCK, is a load from memory
++   that can change its type, or is computed from such a load.  What is
++   available in DOM or fully anticipated is all right.  */
++
++static bool
++uses_partial_load_p (pre_expr expr, basic_block block, basic_block dom,
++		     int depth = 0)
++{
++  auto_vec<tree, 8> ops;
++  if (depth > 16)
++    return flag_strict_aliasing;
++  if (expr->kind == REFERENCE)
++    {
++      vn_reference_t ref = PRE_EXPR_REFERENCE (expr);
++      if (type_may_change_p (ref))
++	return true;
++      vn_reference_op_t op;
++      for (unsigned i = 0; ref->operands.iterate (i, &op); ++i)
++	{
++	  ops.safe_push (op->op0);
++	  ops.safe_push (op->op1);
++	  ops.safe_push (op->op2);
++	}
++    }
++  else if (expr->kind == NARY)
++    {
++      vn_nary_op_t nary = PRE_EXPR_NARY (expr);
++      for (unsigned i = 0; i < nary->length; ++i)
++	ops.safe_push (nary->op[i]);
++    }
++  for (tree op : ops)
++    {
++      if (!op || TREE_CODE (op) != SSA_NAME)
++	continue;
++      unsigned int val = VN_INFO (op)->value_id;
++      if (value_id_constant_p (val)
++	  || bitmap_set_contains_value (AVAIL_OUT (dom), val)
++	  || bitmap_set_contains_value (ANTIC_IN (block), val))
++	continue;
++      pre_expr leader = bitmap_find_leader (PA_IN (block), val);
++      if (leader && uses_partial_load_p (leader, block, dom, depth + 1))
++	return true;
++    }
++  return false;
++}
++
+ /* Perform insertion for partially anticipatable expressions.  There
+    is only one case we will perform insertion for these.  This case is
+    if the expression is partially anticipatable, and fully available.
+@@ -3751,11 +3870,23 @@
+ 	  edge_iterator ei;
+ 
+ 	  val = get_expr_value_id (expr);
++	  if (expr->kind == REFERENCE
++	      && PRE_EXPR_REFERENCE (expr)->vuse
++	      && mixed_load_types_p (val))
++	    continue;
+ 	  if (bitmap_set_contains_value (PHI_GEN (block), val))
+ 	    continue;
+ 	  if (bitmap_set_contains_value (AVAIL_OUT (dom), val))
+ 	    continue;
+ 
++	  /* A load that is only partially anticipated does not run on every
++	     path from here.  Where it does not, nothing says that the memory
++	     has its type, so a store of another type may not be skipped when
++	     its value is looked up in the predecessors.  The same for what is
++	     computed from it.  PR 128645.  */
++	  if (uses_partial_load_p (expr, block, dom))
++	    continue;
++
+ 	  FOR_EACH_EDGE (pred, ei, block->preds)
+ 	    {
+ 	      unsigned int vprime;
+@@ -4062,6 +4193,11 @@
+ 	  continue;
+ 	}
+ 
++      if (expr->kind == REFERENCE
++	  && PRE_EXPR_REFERENCE (expr)->vuse
++	  && mixed_load_types_p (value_id))
++	continue;
++
+       /* If we end up with a punned expression representation and this
+ 	 happens to be a float typed one give up - we can't know for
+ 	 sure whether all paths perform the floating-point load we are
+@@ -4654,6 +4790,37 @@
+ }
+ 
+ 
++/* Do not anticipate the loads of values that are loaded with several types.  */
++
++static void
++remove_mixed_loads (function *fun)
++{
++  basic_block bb;
++  auto_vec<unsigned> ids;
++  FOR_EACH_BB_FN (bb, fun)
++    {
++      unsigned i;
++      bitmap_iterator bi;
++      ids.truncate (0);
++      FOR_EACH_EXPR_ID_IN_SET (EXP_GEN (bb), i, bi)
++	{
++	  pre_expr expr = expression_for_id (i);
++	  if (expr->kind == REFERENCE
++	      && PRE_EXPR_REFERENCE (expr)->vuse
++	      && mixed_load_types_p (get_expr_value_id (expr)))
++	    ids.safe_push (i);
++	}
++      if (ids.is_empty ())
++	continue;
++      for (unsigned id : ids)
++	bitmap_clear_bit (&EXP_GEN (bb)->expressions, id);
++      bitmap_clear (&EXP_GEN (bb)->values);
++      FOR_EACH_EXPR_ID_IN_SET (EXP_GEN (bb), i, bi)
++	bitmap_set_bit (&EXP_GEN (bb)->values,
++			get_expr_value_id (expression_for_id (i)));
++    }
++}
++
+ /* Initialize data structures used by PRE.  */
+ 
+ static void
+@@ -4666,6 +4833,8 @@
+   expressions.safe_push (NULL);
+   value_expressions.create (get_max_value_id () + 1);
+   value_expressions.quick_grow_cleared (get_max_value_id () + 1);
++  value_load_types.create (get_max_value_id () + 1);
++  value_load_types.quick_grow_cleared (get_max_value_id () + 1);
+   constant_value_expressions.create (get_max_constant_value_id () + 1);
+   constant_value_expressions.quick_grow_cleared (get_max_constant_value_id () + 1);
+   name_to_id.create (0);
+@@ -4699,6 +4868,7 @@
+ fini_pre ()
+ {
+   value_expressions.release ();
++  value_load_types.release ();
+   constant_value_expressions.release ();
+   for (unsigned i = 1; i < expressions.length (); ++i)
+     if (expressions[i]->kind == REFERENCE)
+@@ -4807,6 +4977,7 @@
+   if (n_basic_blocks_for_fn (fun) < 4000)
+     {
+       compute_avail (fun);
++      remove_mixed_loads (fun);
+       compute_antic ();
+       insert ();
+     }
+--- a/gcc/tree-ssa-sccvn.cc
++++ b/gcc/tree-ssa-sccvn.cc
+@@ -1939,7 +1939,7 @@
+       vn_walk_kind (vn_walk_kind_),
+       tbaa_p (tbaa_p_), redundant_store_removal_p (redundant_store_removal_p_),
+       saved_operands (vNULL), first_range (), first_set (-2),
+-      first_base_set (-2)
++      first_base_set (-2), using_dummy_vr (false)
+   {
+     if (!last_vuse_ptr)
+       last_vuse_ptr = &last_vuse;
+@@ -1986,7 +1986,7 @@
+       }
+   }
+   ~vn_walk_cb_data ();
+-  void *finish (alias_set_type, alias_set_type, tree);
++  void *finish (alias_set_type, alias_set_type, tree, bool insert = true);
+   void *push_partial_def (pd_data pd,
+ 			  alias_set_type, alias_set_type, HOST_WIDE_INT,
+ 			  HOST_WIDE_INT);
+@@ -2012,6 +2012,9 @@
+   default_splay_tree<pd_range *> known_ranges;
+   obstack ranges_obstack;
+   static constexpr HOST_WIDE_INT bufsize = 64;
++
++  bool using_dummy_vr;
++  vn_reference_s dummy_vr;
+ };
+ 
+ vn_walk_cb_data::~vn_walk_cb_data ()
+@@ -2022,7 +2025,8 @@
+ }
+ 
+ void *
+-vn_walk_cb_data::finish (alias_set_type set, alias_set_type base_set, tree val)
++vn_walk_cb_data::finish (alias_set_type set, alias_set_type base_set, tree val,
++			 bool insert)
+ {
+   if (first_set != -2)
+     {
+@@ -2036,6 +2040,13 @@
+     }
+   if (same_val && !operand_equal_p (val, same_val))
+     return (void *) -1;
++  if (!insert)
++    {
++      memset (&dummy_vr, 0, sizeof (vn_reference_s));
++      dummy_vr.result = val;
++      using_dummy_vr = true;
++      return &dummy_vr;
++    }
+   vec<vn_reference_op_s> &operands
+     = saved_operands.exists () ? saved_operands : vr->operands;
+   return vn_reference_lookup_or_insert_for_pieces (last_vuse, set, base_set,
+@@ -2397,9 +2408,7 @@
+       if (dump_file && (dump_flags & TDF_DETAILS))
+ 	fprintf (dump_file,
+ 		 "Successfully combined %u partial definitions\n", ndefs);
+-      /* We are using the alias-set of the first store we encounter which
+-	 should be appropriate here.  */
+-      return finish (first_set, first_base_set, val);
++      return finish (-2, -2, val, false);
+     }
+   else
+     {
+@@ -4181,6 +4190,12 @@
+ 	  *vnresult = NULL;
+ 	  return NULL_TREE;
+ 	}
++      if (data.using_dummy_vr)
++	{
++	  tree val = (*vnresult)->result;
++	  *vnresult = NULL;
++	  return val;
++	}
+     }
+ 
+   if (*vnresult)
+@@ -4324,6 +4339,8 @@
+ 	      && (!wvnresult->result
+ 		  || !operand_equal_p (wvnresult->result, data.same_val)))
+ 	    return NULL_TREE;
++	  if (data.using_dummy_vr)
++	    return wvnresult->result;
+ 	  if (vnresult)
+ 	    *vnresult = wvnresult;
+ 	  return wvnresult->result;
+@@ -7484,14 +7501,13 @@
+ 		  && tree_nop_conversion_p (TREE_TYPE (rhs), TREE_TYPE (val)))))
+ 	{
+ 	  /* We can only remove the later store if the former aliases
+-	     at least all accesses the later one does or if the store
+-	     was to readonly memory storing the same value.  */
++	     at least all accesses the later one does.  */
+ 	  ao_ref lhs_ref;
+ 	  ao_ref_init (&lhs_ref, lhs);
+ 	  alias_set_type set = ao_ref_alias_set (&lhs_ref);
+ 	  alias_set_type base_set = ao_ref_base_alias_set (&lhs_ref);
+-	  if (! vnresult
+-	      || ((vnresult->set == set
++	  if (vnresult
++	      && ((vnresult->set == set
+ 		   || alias_set_subset_of (set, vnresult->set))
+ 		  && (vnresult->base_set == base_set
+ 		      || alias_set_subset_of (base_set, vnresult->base_set))))
+--- a/gcc/tree-ssa-loop-im.cc
++++ b/gcc/tree-ssa-loop-im.cc
+@@ -1709,8 +1709,8 @@
+ 	      if (TREE_CODE (*mem) == MEM_REF
+ 		  || TREE_CODE (*mem) == TARGET_MEM_REF)
+ 		{
+-		  (*slot)->mem.ref = *mem;
+-		  (*slot)->mem.base_alias_set = ao_ref_base_alias_set (&aor);
++		  ao_ref_base_alias_set (&aor);
++		  (*slot)->mem = aor;
+ 		}
+ 	      else
+ 		{
+@@ -1726,6 +1726,8 @@
+ 				   build_int_cst (ref_alias_type, mem_off));
+ 		  if ((*slot)->mem.volatile_p)
+ 		    TREE_THIS_VOLATILE (new_ref) = 1;
++		  if (reverse_storage_order_for_component_p (*mem))
++		    REF_REVERSE_STORAGE_ORDER (new_ref) = 1;
+ 		  (*slot)->mem.ref = new_ref;
+ 		  /* Make sure the recorded base and offset are consistent
+ 		     with the newly built ref.  */

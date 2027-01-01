@@ -70,17 +70,38 @@ Bugs from GCC's list that we looked at for patch 22 and left open.
 
 | PR | What | Why it is open |
 |---|---|---|
-| 128638, 128645 | A load is moved past a store of another type | No fix at GCC. The examples give the right result with our compiler, on a 68000 at all levels |
-| 126270 | The upper bits of a register are garbage after a sign extension was removed | No fix at GCC. The example gives the right result with our compiler |
-| 104028 | "value out of range" for a very large `switch` | The assembler stops with an error, so there is no wrong program. `-mlong-jump-table-offsets` helps |
 | 98262 | `a6` in the list of an `asm` | GCC says that `a6` cannot be used there. No wrong program |
 | 121847, 128546 | Compiler crashes with the new register allocator | Only with `-mlra`, which is off for us |
 | 121941 | Thread-local variables, weak symbols | Only for Linux |
-| 122108, 123816, 123915 | Fixed-point types (`_Accum`, `_Fract`) | Hardly used |
-| 28889, 28896 | `-fstack-limit-symbol` on a 68000 | Option hardly used |
-| 33068 | `volatile` bit-fields in C++ | Not looked into |
+| 122108, 123816, 123915 | Fixed-point types (`_Accum`, `_Fract`) | Cannot happen: our target does not have these types, the compiler gives an error |
+| 28889, 28896 | `-fstack-limit-symbol` on a 68000 | Not a wrong program: the compiler warns that a 68000 does not have it, and ignores it |
 | 118977 | `__atomic_test_and_set` is missing on ColdFire | Belongs to libatomic, which we do not build |
-| 129533, 126604 | C++: constant expressions, `std::inclusive_scan` | We build no libstdc++, and the first one is not looked into |
+| 126604 | C++: `std::inclusive_scan` | We build no libstdc++ |
+
+### Fixed in patches 31 and 32
+
+An earlier version of this file said that the first three do not happen on a 68000. Their examples use `double` and 64-bit
+`long`, which hides the bug here. With types of 4 bytes it is there.
+
+| PR | What | Seen to fail on a 68000, also with the original GCC | Fix |
+|---|---|---|---|
+| 128637 | A value made of several stores is used for a load with another type | `-O2`, `-O3`, `-Os` | the one of GCC 17 |
+| 128638 | A load is moved past a store of another type, because of a load on a path that does not run | `-O2`, `-O3` | our own, GCC has none |
+| 128645 | The same with partial PRE | `-O3` | our own, GCC has none |
+| 104028 | "value out of range": two equal `switch` tables become one, and it is too far away from the code that reads it | `-Os`, 23 of 100 programs made for it. An error of the assembler, no wrong program | our own, GCC has none |
+| 127858 | A load is moved out of a loop past a store to the same place, if the place is read in two ways. Plain C without casts is enough | `-O2`, `-O3` | the one of GCC 16.3 |
+| 128461 | The byte order of a `scalar_storage_order` struct is lost in a loop | `-O1` and up | the one of GCC 17 |
+| 126270 | The upper bits of a register are garbage after a sign extension was removed | no, found by reading | our own, GCC has none |
+| 129326 | `strlen` gives the old length after a shorter string was copied over the start of a longer one | `-O2`, `-O3` | our own, GCC has none |
+| 129533 | C++: a loop in a constant expression that is left with `return` forgets a destructor | yes, all CPUs | a part of the one of GCC 17 |
+
+The official GCC 16 branch had 243 bugs fixed between 16.2 and 1 January 2027. Patch 32 has those that are for all CPUs and not only for
+vectors or `_BitInt`. Their tests were run on a 68000: 126153, 126563, 127521, 127762, 127764, 127966, 128008, 128054, 128302 and 129249 gave
+wrong programs there. The header of the patch has the whole list.
+Bugs found later in those fixes were looked for too: the one for 127377 had a mistake (PR 128322), which GCC corrected only in version 17. That
+correction and the one of PR 128818 are in patch 32.
+
+PR 120070 (compiler crash in `reload`, three examples) is fixed since patch 18. PR 33068 (`volatile` bit-fields in C++) works in GCC 16.
 
 PR 127989 (`volatile` read with fewer bits than declared) does not happen on a 68k.
 
