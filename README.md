@@ -65,6 +65,8 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 34 | 16 bit multiplication by a constant on the 68000 and 68010: `x * 40` is done with shifts and additions where that is faster, 32 cycles in place of 50. Not with `-Os`. Hardly changes the speed of the games, CoreMark, zlib and Doom |
 | 36 | `while ((*d++ = *s++) != 0);` copies straight from memory to memory, 22 cycles per character in place of 26. With `-Os` loops have more often a pointer for each array and no index: CoreMark is 0.4% smaller, the games 0.3%, zlib 0.1%, Linux hardly. That string copy takes 22 cycles in place of 50 |
 | 37 | `tab[i]` with a 16 bit index on the 68000 and 68010: one `muls.w` in place of shifts and additions of 32 bits where that is faster, for about 320 of 418 sizes of a structure, up to 68 cycles. With `-Os` where it is at least 6 bytes smaller: Doom is 308 bytes smaller, Linux 416. Hardly changes the speed of the games, CoreMark and zlib |
+| 38 | libgcc for the 68020 and up, with and without FPU. Programs for an FPU got wrong numbers from the only one that there was, and 64 bit divisions are faster now |
+| 39 | No `clr.w` before the `swap` in `(x >> 16) & mask` if the mask has at most 16 bits |
 
 `patches/unused/` has patches that work but are not worth it yet. `build.sh` does not apply them.
 
@@ -84,6 +86,13 @@ for calls through a pointer or to assembler code, use an attribute on the functi
     uint8_t (*read)(void *user, uint16_t address) __attribute__((regparm));
 
 Mixing the two kinds is a compile error.
+
+## Other CPUs
+
+There is a libgcc for the 68000 to 68010 and CPU32, one for the 68020 to 68040 and one for the 68060 and `-m68020-60`. The last two
+also exist for `-msoft-float`. The compiler chooses by the options that it gets **when it links**, so give it `-mcpu=68030` there
+too. Without it, `float` and `double` results of libgcc are in the wrong register. Give only one `-mcpu=`: with two, the library
+can be the one of the wrong CPU, and a 68000 crashes.
 
 ## Options worth trying
 
@@ -107,7 +116,7 @@ Run `bench.sh` first, it makes the emulator for the others.
 | `bench.sh "label\|gcc\|flags"...` | Cycles of code from the games. Checks the results too |
 | `corpus.sh gcc folder flags` | Cycles and size of all C code of the games, counted without running it. Empties the folder first |
 | `torture.sh gcc file flags` | The execute tests of GCC |
-| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzprod.py` arrays of structures and products by a constant, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests, with `GEN=fuzzvars.py` variables that are changed in memory and stores from high to low addresses, with `GEN=fuzztypes.py` memory that is read and written with several types |
+| `fuzz.sh gcc reference seed count` | Random programs, compared with a reference compiler. With `GEN=fuzz64.py` in front they use 64 bit values and bit-fields, with `GEN=fuzzexit.py` functions that can return early, with `GEN=fuzzcopy.py` loops that copy, with `GEN=fuzzprod.py` arrays of structures and products by a constant, with `GEN=fuzzswap.py` the high half of a number with a mask, with `GEN=fuzzfind.py` loops that look for something, with `GEN=fuzzbits.py` words that are changed byte by byte, with `GEN=fuzzloop.py` loops with many constants and bit tests, with `GEN=fuzzvars.py` variables that are changed in memory and stores from high to low addresses, with `GEN=fuzztypes.py` memory that is read and written with several types |
 | `rg-cc.sh rg-cc kernels`, `rg-cc.sh rg-cc fuzz seed count` | The same benchmarks and random programs with [rg-cc](https://rg.atari.org/tools/rg-cc) as a second compiler |
 | `irq.sh gcc` | Interrupt handlers only use registers they saved. The other tests do not see this |
 | `linux.sh name gcc-prefix boot\|test\|test2 Os\|O2` | Builds [Linux for the Atari ST](https://github.com/udoschneider/stlx) and starts it in Hatari, `test` and `test2` with the tests that Linux has for itself. `linux-log.py` compares the results of two compilers |

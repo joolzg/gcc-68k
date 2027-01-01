@@ -72,7 +72,7 @@ do_linux_headers() {
 do_gcc() {
   fresh gcc
   "$SRC/gcc-$GCC/configure" --target=$TARGET --prefix="$PREFIX" --with-sysroot="$SYSROOT" \
-    --with-cpu=$CPU --enable-languages=c,c++ --disable-multilib --disable-nls \
+    --with-cpu=$CPU --enable-languages=c,c++ --enable-multilib --disable-nls \
     --disable-shared --disable-threads --disable-bootstrap CFLAGS=-O2 CXXFLAGS=-O2
   make -j"$JOBS" all-gcc MAKEINFO=true && make install-gcc MAKEINFO=true
 }
@@ -91,7 +91,8 @@ do_libgcc() {
   # Not position independent: that needs a GOT, and the linker scripts of ST programs have none
   make -j"$JOBS" all-gcc MAKEINFO=true
   make configure-target-libgcc
-  sed -i "s/^PICFLAG = .*/PICFLAG =/" $TARGET/libgcc/Makefile
+  # One for the 68000, and with and without FPU for the 68020 to 68040 and for the 68020 to 68060
+  find $TARGET -path '*/libgcc/Makefile' -exec sed -i "s/^PICFLAG = .*/PICFLAG =/" {} +
   make -j"$JOBS" all-target-libgcc MAKEINFO=true
   make install-strip-gcc install-target-libgcc MAKEINFO=true
 }

@@ -43,12 +43,17 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 | 3 | `fix_truncdfsi2`, `hi2`, `qi2` (68040): the same with the two scratch registers of a conversion to an integer in memory | `p[i] = d;` with `int *p; double d;` | no, found by reading | fixed | no |
 | 13 | 68020 to 68060: clearing bit `n` of a byte in memory, with `n` of 8 or more, clears a bit in the memory **in front of** the byte. The combiner makes a bit-field of it, and `bfclr` takes any position. The byte should stay the same. In the original compiler it is a wrong bit in the byte itself (PR 126121); patch 22 fixed that and so uncovered this one | `*p &= ~(1 << n);` with `unsigned char *p` | yes, 68020, 68040, and GCC 17 of 27 December 2026 | fixed in patch 23 | no |
 | 19 | All CPUs with an FPU: a `float` in `fp0` or `fp1` that is kept over a call is saved with its 12 bytes (8 on ColdFire) and read back as a `float` from the last 4 of them, which is garbage. GCC thinks that a register can be read in any mode, as the 68k port does not define `TARGET_CAN_CHANGE_MODE_CLASS`. The pass "late combine" then does it | `fmove.x %fp1,-28(%fp)` and later `fmove.s -20(%fp),%fp0`. Needs more values than there are other FPU registers, as in `init_anim` of Actua Soccer | yes, 68030 and 68040, `-O2`, `-O3` and `-Os`, and ColdFire, also with the original GCC. The code is the same in GCC 17 | fixed in patch 33 | no |
+| 20 | No wrong results, only slow: `include/longlong.h` says that the 68020, 68030, 68040 and CPU32 multiply 32x32 to 64 bits and divide 64 by 32 bits, but it only tests `__mc68020__`. GCC does not define that for `-mcpu=68030` and `-mcpu=68040`, so a libgcc built for these uses the code of the 68000 for 64-bit division and multiplication, and does not use `bfffo` | build libgcc with `-mcpu=68030` and look at `__divdi3`: 32/32 bit divisions and `mulu.w`, no 64/32 bit `divu.l` | yes, 68030. For the 68040 only the missing macro was checked | fixed in patch 38 | no, and not searched yet |
 
 ## 3. Not a bug on Linux, but wrong for us
 
 | # | What | Example | Seen to fail | State |
 |---|---|---|---|---|
 | 11 | Nested functions whose address is taken call Linux (`trap #0`) to clear the cache. Without Linux, as on an Atari ST, this crashes. The 68000 and 68010 have no cache, so they do not make the call any longer. From the 68020 on the call is needed, because there is a cache. A program without Linux then needs its own `__clear_cache` or `trap #0` handler | `int f(int a) { int g(int b) { return a + b; } return call(g); }` | yes, 68000 | fixed for 68000 and 68010 |
+
+A mistake of our own, not of GCC: until patch 38 there was only a libgcc for the 68000. A program for an FPU got wrong numbers from
+its functions that return `float`, `double` or complex numbers, as they are in `d0` and not in `fp0`: `(double)x` with a 64 bit `x`, for example.
+Seen on the 68020 to 68060. `bench/cpu/shipped.sh` tests it; the tests before made their own libgcc for each CPU, so they did not see it.
 
 A mistake of our own patch 20, not of GCC: with `-mpcrel`, a store to a global variable became `move.l %d0,(x:w,%pc)`, which no 68k has. The
 assembler gives an error, so there are no wrong programs. Patch 26 fixes it.

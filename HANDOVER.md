@@ -1,6 +1,6 @@
-# Handover, 1 January 2027
+# Handover, 2 January 2027
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 34, 36 and 37 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 34 and 36 to 39 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
 wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, Tempest with all, the other four with 01 to 30. Patches 31 to 33 do not change
 their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, and 36 one loop each in Asteroids and
 BattleZone, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
@@ -8,7 +8,11 @@ those with `float` or `double`: libgcc is new too.
 
 Patch 37 changes one file each in Galaga, Pheonix, StarWars, Tempest and the TT version of BattleZone. In Tempest `x * 32000` takes
 50 cycles in place of 76, but it is done so rarely that a picture is only 16 cycles of 440,000 faster. Only Tempest was built again with it,
-and played in Hatari, all eight files. Qix is built with patches 01 to 34 and 36.
+and played in Hatari, all eight files. Qix is built with it too.
+
+Patches 38 and 39 change nothing in the code of the six games, also not in their TT and Falcon versions. **Programs for a CPU with an FPU should be built again:** with the old libgcc
+some functions gave wrong numbers, `(double)x` with a 64 bit `x` for example (see BUGS.md). Give the CPU option when linking too. Actua
+Soccer for the TT and the Amiga gets about 6% faster by a new build, which is not made yet.
 
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
@@ -93,12 +97,26 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 
    Then the speed. `-mcpu=68030` uses the instructions of the 68020, but most of our passes are only for the 68000 and 68010
    (`TUNE_68000_10` in `m68k.cc`):
-   - First a way to measure: our emulator counts cycles of a 68000. A 68030 needs its caches counted too, and the 68882. QEMU does not count
-     cycles. See how exact Hatari is for a TT.
-   - Make a profile of a match, and look at the code of the most expensive functions.
+   - **Measuring works since 1 January 2027, in `build/work/tt30` (not in git).** `mk.sh` builds the match of Actua Soccer, `run.sh <build> profile`
+     plays pictures 600 to 620 on Hatari's 68030, `top.py <build>` lists the functions. The last picture must be `1acdd782`, as on the PC.
+     Hatari times `muls.l`, `divs.l`, bit-fields, shifts and the FPU much too cheaply; `top.py` replaces these by Motorola's times, from memory and
+     not checked with the manual. So compare builds, and do not trust the absolute cycles. Nothing here measures a 68040.
+   - Million cycles for these 20 pictures (corrected). All draw the same last picture:
+
+     | | Original GCC | Patch 37 | with 38 | with 38 and 39 |
+     |---|--:|--:|--:|--:|
+     | TT | 214.9 | 205.4 | 198.7 | 193.6 |
+     | Amiga | 216.4 | 206.8 | 200.4 | 194.5 |
+
+   - `ground` (drawing the pitch) is still 30% of it.
+   - Next: the sum of two 64 bit products goes through address registers for nothing (`addobjy`, `addobjfc`, `addobjnc`), about 1% (estimated).
    - See which of our passes help there too.
-   - A libgcc for the 68020 and up. There is only one now, built for the 68000, so `-msoft-float` (a Falcon without FPU) is slower than it
-     could be. `-mcpu=68030` uses the FPU unless there is `-msoft-float`.
+   - The pass for known bits runs for the 68020 to 68040 since patch 39, but only for the swap. The rest of it is not measured there.
+
+   **Size compared with clang-68k** (2 January 2027, same source and flags, `build/work/tmp/clangcmp`): clang is 4.6% smaller on Galaga (98,576
+   and 94,080 bytes) and 5.9% on Pheonix, only the C code 7.6% and 16.5%. The 11.8% in its README compares with our compiler of 30
+   December, as its script does not build the gcc side again. Most of it is in a few functions: `exec_opcode` of Pheonix 13,316 and 5,856 bytes,
+   `sound_calculate_step` 2,222 and 1,040. Not looked at yet.
 
    To think about in the future, both seen in `DrawMOB` of Actua Soccer (`Frontend/sprite.c`):
    - An idea of the user: reserve the place for the arguments once in front of a loop, and store them with `move.l %d2,4(%sp)` and
@@ -111,7 +129,7 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r38a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r40a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
 4. Make a new patch with `FILES=files38 bash build/work/mkpatch.sh 38-name build/work/hdr38` (`files38` is the list of changed files, `hdr38` the
    text at the start). It has to print `different: 0`. By hand: `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
@@ -121,36 +139,39 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r37e` in it is
-the installed compiler, with patches 01 to 34, 36 and 37, to compare with. Linux was last booted with `r37d`, which makes the same code, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r38a` in it is
+the installed compiler, with patches 01 to 34 and 36 to 39, to compare with (the files differ, as it was built in another folder, but not the
+code that it makes). The one before is in `backup37`, its build folder in `gcc37-build`. Linux was last booted with `r38a`, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
 The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r38a`:
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r40a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r38a r37e 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr38a`. Use a new seed every time |
-| `bash build/work/chk.sh r38a r37e 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r38a -B$PWD/opt/r38a/` | Galaga in Hatari. `galdyn/r38a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r38a -B$PWD/build/work/opt/r38a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r38a` | Code of all games in `as/r38a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r37e` to see if a change affects the games |
-| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup36` | Which files of the games get other code from the installed compiler than from the one in `backup36`. All six games with their TT and Falcon versions, so it shows which to build again |
+| `bash build/work/fullchk.sh r40a r38a 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr40a`. Use a new seed every time |
+| `bash build/work/chk.sh r40a r38a 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r40a -B$PWD/opt/r40a/` | Galaga in Hatari. `galdyn/r40a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r40a -B$PWD/build/work/opt/r40a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r40a` | Code of all games in `as/r40a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r38a` to see if a change affects the games |
+| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup37` | Which files of the games get other code from the installed compiler than from the one in `backup37`. All six games with their TT and Falcon versions, so it shows which to build again |
 | `bash bench/copytest.sh <gcc> build/baseline/bin/m68k-linux-gnu-gcc` | Copies that test the value (patch 36). 0 wrong, and not 0 copies. Not in `fullchk.sh` |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r38a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r38a $PWD/build/work/opt/w38a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r40a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r40a $PWD/build/work/opt/w40a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 | `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, with `test2` both give 789 ok and 2 not ok, because of the configuration. Up to half an hour each |
 | `bash build/work/pr/new/ft.sh <gcc> 5000 100 <label>` | 100 programs of `fuzztypes.py` at five settings, much faster than `fuzz.sh`. `ftred.py` there makes a failing one smaller |
 | `cd build/work/pr/new; bash swrun.sh <gcc> 1 50` | Programs with big `switch` tables. Prints errors of the assembler (PR 104028) |
-| `bash build/work/pr/new/up16/all.sh r38a=$PWD/build/work/opt/w38a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
+| `bash build/work/pr/new/up16/all.sh r40a=$PWD/build/work/opt/w40a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r38a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
-| `bash build/work/cpu3.sh r38a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `bash build/work/cpuchk.sh r40a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash bench/cpu/shipped.sh <gcc>` | The library that the compiler chooses itself, on every CPU. `cpuchk.sh` makes its own for each CPU, so it does not see if the installed ones are wrong. Not in `cpuchk.sh` |
+| `GEN=fuzzswap.py CPUS="68020 68030f 68040 68060 2040" bash bench/cpu/fuzzfpu.sh <gcc> build/work/cpu-r40a 52000 60` | Random programs with `(x >> 16) & mask` on these CPUs (patch 39) |
+| `bash build/work/cpu3.sh r40a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w38a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w40a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
@@ -198,7 +219,8 @@ All of them have to give 0 differences. They also test `-O1`, where fewer passes
   `PATH`.
 - **`float68000.S` and `double68000.S`** in libgcc are copies of the files in `runtime/` of the clang-68k project, with a header. When they
   change there, copy them again and run `bench/cpu/fpu.sh`.
-- **libgcc** belongs to the compiler since patch 09. `bench/rebuild.sh` installs both. `mkv.sh` takes the installed libgcc, so
+- **libgcc** belongs to the compiler since patch 09. `bench/rebuild.sh` installs the compiler and all five libraries. The folder `build/gcc` has to be made
+  with `--enable-multilib` for that, as `build.sh` does since patch 38. A change of `t-linux` or `t-mlibs` needs `s-mlib` in `build/gcc/gcc` to be moved away first. `mkv.sh` takes the installed libgcc, so
   that is not enough for a change in libgcc itself. `bench/cpu/libgcc.sh` makes one with the trial compiler.
 - **`/tmp` has a quota.** Dumps with `-da` and `-g` can be gigabytes. When it is full, tests stop with strange results.
 - **Moving an instruction to a way out of a loop** can make a new block between `jcc` and `dbra`. Then they no longer become one
@@ -228,7 +250,7 @@ To go back, `build/work/` has older compilers. The number is that of the last pa
 
 | Folder | Has the patches |
 |---|---|
-| `backup36` | 01 to 34 and 36 |
+| `backup37` | 01 to 34 and 36 |
 | `backup34`, `backup33`, `backup32`, `backup30` | 01 to 34, 33, 32, 30 |
 | `backup29`, `backup28`, `backup27`, `backup26` | 01 to 29, 28, 27, 26 |
 | `backup24` | 01 to 24 |

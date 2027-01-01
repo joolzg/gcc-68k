@@ -1,0 +1,141 @@
+No clr.w before the swap in (x >> 16) & mask if the mask has at most 16 bits.
+
+	move.l d3,d4			move.l d3,d4
+	clr.w d4			swap d4
+	swap d4				and.l d2,d4
+	and.l d2,d4
+
+The pass that follows the known bits of registers sees that the high half of
+the mask is 0.  It runs for the 68020 to 68040 too now, but only does this.
+
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -12292,7 +12292,7 @@
+   pass_m68k_known_bits (gcc::context *ctxt)
+     : rtl_opt_pass (pass_data_m68k_known_bits, ctxt) {}
+   bool gate (function *) final override
+-    { return optimize > 0 && TUNE_68000_10 && !TARGET_COLDFIRE; }
++    { return optimize > 0 && !TARGET_COLDFIRE && !TUNE_68060; }
+   unsigned int execute (function *) final override;
+ 
+ private:
+@@ -12314,6 +12314,8 @@
+   void load (const m68k_bits_state &);
+   bool leave (edge);
+   bool simplify (rtx_insn *);
++  void find_swap (rtx_insn *);
++  void do_swaps ();
+   static void forget (rtx, const_rtx, void *);
+ 
+   /* What is known now, by register number, and the registers for which that
+@@ -12324,6 +12326,8 @@
+   /* The same at the start of each block.  */
+   auto_vec<m68k_bits_state> m_in;
+   auto_vec<bool> m_seen, m_todo;
++  /* Shifts by 16 and the insns that mask their results.  */
++  auto_vec<std::pair<rtx_insn *, rtx_insn *> > m_swaps;
+ };
+ 
+ /* Set *SHIFT and *MASK to the place of the bits that the zero_extract or
+@@ -12921,6 +12925,76 @@
+   return true;
+ }
+ 
++/* In
++
++     y = x >> 16;		clr.w d0 ; swap d0
++     z = y & mask;		and.l d1,d0
++
++   the clr is not needed if the high half of the mask is 0.  Remember it if
++   INSN is such an AND and nothing else uses y.  */
++
++void
++pass_m68k_known_bits::find_swap (rtx_insn *insn)
++{
++  rtx set = single_set (insn);
++  if (!set || !NONJUMP_INSN_P (insn) || GET_CODE (SET_SRC (set)) != AND
++      || GET_MODE (SET_SRC (set)) != SImode)
++    return;
++  for (int i = 0; i < 2; i++)
++    {
++      rtx y = XEXP (SET_SRC (set), i), mask = XEXP (SET_SRC (set), !i);
++      if (!reg_p (y) || !reg_p (mask) || REGNO (y) == REGNO (mask)
++	  || (~value (mask, SImode).zero & HOST_WIDE_INT_C (0xffff0000)) != 0
++	  || DF_REG_DEF_COUNT (REGNO (y)) != 1)
++	continue;
++      rtx_insn *def = DF_REF_INSN (DF_REG_DEF_CHAIN (REGNO (y)));
++      if (!NONJUMP_INSN_P (def)
++	  || BLOCK_FOR_INSN (def) != BLOCK_FOR_INSN (insn))
++	continue;
++      rtx from = single_set (def);
++      if (!from || SET_DEST (from) != y
++	  || GET_CODE (SET_SRC (from)) != LSHIFTRT
++	  || !reg_p (XEXP (SET_SRC (from), 0))
++	  || XEXP (SET_SRC (from), 1) != GEN_INT (16))
++	continue;
++      int uses = 0;
++      for (df_ref use = DF_REG_USE_CHAIN (REGNO (y)); use;
++	   use = DF_REF_NEXT_REG (use))
++	if (!DF_REF_INSN_INFO (use) || !DEBUG_INSN_P (DF_REF_INSN (use)))
++	  uses++;
++      if (uses != 1)
++	continue;
++      m_swaps.safe_push (std::make_pair (def, insn));
++      return;
++    }
++}
++
++/* Change them.  The shift stays for debug insns, and is dead.  */
++
++void
++pass_m68k_known_bits::do_swaps ()
++{
++  for (auto &p : m_swaps)
++    {
++      rtx from = single_set (p.first), to = single_set (p.second);
++      if (!from || !to || GET_CODE (SET_SRC (from)) != LSHIFTRT
++	  || GET_CODE (SET_SRC (to)) != AND)
++	continue;
++      rtx y = SET_DEST (from), src = SET_SRC (to);
++      int i = XEXP (src, 0) == y ? 0 : 1;
++      if (XEXP (src, i) != y)
++	continue;
++      rtx swapped = gen_reg_rtx (SImode);
++      rtx x = gen_rtx_ROTATE (SImode, XEXP (SET_SRC (from), 0), GEN_INT (16));
++      if (!validate_change (p.second, &XEXP (src, i), swapped, 0))
++	continue;
++      emit_insn_before (gen_rtx_SET (swapped, x), p.first);
++      if (dump_file)
++	fprintf (dump_file, "insn %d only needs a swap\n",
++		 INSN_UID (p.second));
++    }
++}
++
+ unsigned int
+ pass_m68k_known_bits::execute (function *)
+ {
+@@ -13024,9 +13098,14 @@
+       FOR_BB_INSNS_SAFE (bb, insn, next)
+ 	if (NONDEBUG_INSN_P (insn))
+ 	  {
+-	    simplify (insn);
++	    /* The rest is not measured on the 68020 and up.  */
++	    if (TUNE_68000_10)
++	      simplify (insn);
++	    find_swap (insn);
+ 	    step (insn);
+ 	  }
++      if (!TUNE_68000_10)
++	continue;
+       rtx_insn *jump = BB_END (bb);
+       if (!any_condjump_p (jump) || !onlyjump_p (jump)
+ 	  || EDGE_COUNT (bb->succs) != 2)
+@@ -13048,6 +13127,8 @@
+       cleanup = true;
+     }
+ 
++  do_swaps ();
++  m_swaps.release ();
+   for (m68k_bits_state &x : m_in)
+     x.release ();
+   m_now.release ();

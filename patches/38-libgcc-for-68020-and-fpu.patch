@@ -1,0 +1,85 @@
+Libraries for the 68020 and up, with and without FPU.
+
+There was only one libgcc, for the 68000.  Programs for a CPU with an FPU got
+wrong numbers from it, as it returns float and double in d0 and they take them
+from fp0: (double) x with a long long x, __builtin_powi, complex numbers.  And
+it divides 64 bits by 32 in 16 bit steps, where a 68020 has one instruction.
+
+GCC now has five, and the driver chooses by -mcpu=, -march= or -m68020-40:
+- the 68000 one, also for the 68010 and CPU32,
+- m68020-40 for the 68020, 68030 and 68040,
+- m68020-60 for the 68060 as well, without the instructions that it has not,
+- the last two with -msoft-float.
+It needs --enable-multilib.
+
+longlong.h only tested __mc68020__, which GCC does not define for a 68030 or
+68040, so a libgcc for them had the slow code of the 68000.
+
+--- a/include/longlong.h
++++ b/include/longlong.h
+@@ -643,7 +643,9 @@
+ 	     "g" ((USItype) (bl)))
+ 
+ /* The '020, '030, '040, '060 and CPU32 have 32x32->64 and 64/32->32q-32r.  */
+-#if (defined (__mc68020__) && !defined (__mc68060__))
++/* GCC defines only the macro of the CPU itself, not __mc68020__ for all.  */
++#if ((defined (__mc68020__) || defined (__mc68030__) \
++      || defined (__mc68040__)) && !defined (__mc68060__))
+ #define umul_ppmm(w1, w0, u, v) \
+   __asm__ ("mulu%.l %3,%1:%0"						\
+ 	   : "=d" ((USItype) (w0)),					\
+@@ -744,7 +746,9 @@
+ 
+ /* The '020, '030, '040 and '060 have bitfield insns.
+    cpu32 disguises as a 68020, but lacks them.  */
+-#if defined (__mc68020__) && !defined (__mcpu32__)
++#if ((defined (__mc68020__) || defined (__mc68030__) \
++      || defined (__mc68040__) || defined (__mc68060__)) \
++     && !defined (__mcpu32__))
+ #define count_leading_zeros(count, x) \
+   __asm__ ("bfffo %1{%b2:%b2},%0"					\
+ 	   : "=d" ((USItype) (count))					\
+--- a/gcc/config/m68k/t-linux
++++ b/gcc/config/m68k/t-linux
+@@ -16,8 +16,18 @@
+ # along with GCC; see the file COPYING3.  If not see
+ # <http://www.gnu.org/licenses/>.
+ 
+-# Code for the 68000 runs on every 680x0, so that is the only library.
++# The default library is for the 68000.  Its code runs on every 680x0, but it
++# returns floating point numbers in d0, so programs for an FPU cannot use it.
++# One library is for the 68020 to 68040 and one that does without the
++# instructions that the 68060 has not, each with and without FPU.
+ M68K_MLIB_CPU += && (CPU == "m68000")
++M68K_MLIB_OPTIONS += m68020-40/m68020-60 msoft-float
++M68K_MLIB_DIRNAMES += m68020-40 m68020-60 softfp
++M68K_MLIB_MATCHES += m68020-40=mcpu?68020 m68020-40=mcpu?68030 \
++		     m68020-40=mcpu?68040 m68020-60=mcpu?68060 \
++		     m68020-40=march?68020 m68020-40=march?68030 \
++		     m68020-40=march?68040 m68020-60=march?68060
++M68K_MLIB_EXCEPTIONS += msoft-float
+ 
+ ifeq ($(M68K_ARCH),m68k)
+ MULTIARCH_DIRNAME = $(call if_multiarch,m68k-linux-gnu)
+--- a/gcc/config/m68k/t-mlibs
++++ b/gcc/config/m68k/t-mlibs
+@@ -53,7 +53,8 @@
+ MULTILIB_DIRNAMES += $(M68K_MLIB_DIRNAMES)
+ MULTILIB_OPTIONS += $(M68K_MLIB_OPTIONS)
+ 
+-MULTILIB_MATCHES :=
++# The subtarget's own matches are first, as the first one counts.
++MULTILIB_MATCHES := $(M68K_MLIB_MATCHES)
+ 
+ ifneq ($(M68K_ARCH),cf)
+ # Map -march=* options to the representative -mcpu=* option.
+@@ -77,7 +78,8 @@
+ 	 (CPU_NAME != MLIB) $(M68K_MLIB_CPU), \
+ 	 ("mcpu?"MLIB"=mcpu?"CPU_NAME))
+ 
+-MULTILIB_EXCEPTIONS :=
++# Add subtarget specific exceptions.
++MULTILIB_EXCEPTIONS := $(M68K_MLIB_EXCEPTIONS)
+ 
+ ifeq ($(firstword $(M68K_MLIB_OPTIONS)),msoft-float)
+ # Exclude soft-float multilibs for targets that default to soft-float anyway.
