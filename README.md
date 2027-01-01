@@ -121,3 +121,16 @@ Run `bench.sh` first, it makes the emulator for the others.
 
 To compare with, `build/baseline` has a GCC with only patches 01 and 02. `build.sh` does not make that one.
 Some tests of GCC fail with it as well, so look at the difference between the two.
+
+## Licence
+
+Copyright (C) 2026-2027 Julian Gardner. The parts of the patches that come from GCC are copyright of the Free Software Foundation and
+the other authors of GCC.
+
+The same licence as GCC: everything here is free software, and you may share and change it under the GNU General Public License,
+version 3 or (at your option) any later version, see [COPYING](COPYING). There is no warranty.
+
+- What the patches change in libgcc also has the GCC Runtime Library Exception 3.1, see [COPYING.RUNTIME](COPYING.RUNTIME). So
+  programs built with this compiler do not have to be under the GPL.
+- `float68000.S` and `double68000.S` in patch 24 come from the clang-68k project and stay under the Apache License 2.0 with LLVM
+  Exceptions, see [COPYING.APACHE](COPYING.APACHE).
