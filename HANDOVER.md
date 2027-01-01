@@ -27,30 +27,18 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 | Galaga | yes | yes, 1,200 steps, memory the same as before |
 | Pheonix | yes | yes, three seeds, plays the same. The TT version is not tested |
 | BattleZone | yes | yes in Hatari, the user listened to the sound |
-| Asteroids, Tempest, StarWars | yes | started in Hatari on 1 January and they looked right. The user did not say yet if everything was good, mainly the sound |
+| Asteroids, Tempest, StarWars | yes | yes in Hatari on 1 January 2027, the user played them and they played well |
 
 ## Open work, in this order
 
-1. **Asteroids, Tempest and StarWars:** ask the user if they played well, see above.
-2. **Known bugs of GCC:** patch 22 fixes about 70 from GCC's list, for all 680x0 and ColdFire CPUs, and those we found ourselves.
+1. **Known bugs of GCC:** patch 22 fixes about 70 from GCC's list, for all 680x0 and ColdFire CPUs, and those we found ourselves.
    [BUGS.md](BUGS.md) has our own bugs and what is left. New bugs go in there at once. Bugs of the 68000 come first.
-3. **Send the bug reports.** The texts are in `reports/`. The user sends them, in their own words: GCC has
-   [rules about AI](https://gcc.gnu.org/ai-policy.html) and does not take patches written by one.
+2. **Send the bug reports.** `reports/gcc-bug-reports.md` has all of them: 13 new reports and 6 comments for known ones, with the facts,
+   the examples (`reports/pr/`) and what not to send. The user sends them, in their own words: GCC has
+   [rules about AI](https://gcc.gnu.org/ai-policy.html) and does not take patches written by one. Write the number of each report into
+   that file and into [BUGS.md](BUGS.md). The older texts in `reports/` are contained in it.
 
-   | Text | Our patch | At GCC |
-   |---|---|---|
-   | `gcc-push-shift32-bug.md` | 13 | not reported yet |
-   | `gcc-reload-bug.md` | 06 | not reported yet |
-   | `gcc-pr128524-comment.md` | 03 | half of it reported, as PR 128524 |
-   | `gcc-pr125728-comment.md` | 05 | reported as PR 125728, with the same fix |
-   | no text yet | 15 | half of it reported, as [PR 123853](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=123853). 64 bit copies that read at the wrong place are not in it |
-   | not needed | 16 | reported as [PR 129019](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=129019), with the same fix |
-   | not needed | 17 | all four are reported: PR 66087, 127585, 128820 and 128845 |
-   | not needed | 18 | the crash is reported as [PR 127300](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=127300), with `-O1 -fext-dce`. It also happens at `-O2`: `bench/fuzz64.py 994103` |
-   | no text yet | 22 | our own bugs in [BUGS.md](BUGS.md), and our fixes for PR 129298 and 129851, for which GCC has none |
-   | no text yet | 20 | the crash in combine: we did not find it in the list of m68k bugs, `build/work/pr/t/combine-crash.c` is the example. PR 80786 and 126736 are reported |
-
-4. **More speed.** Ways to find something:
+3. **More speed.** Ways to find something:
    - Make a profile of Doom, Galaga and Pheonix and take the most expensive pattern that is left. For Pheonix: `build/work/ph/php` is the
      game with a profile, `ph/top.py` lists the functions, `hot.py` shows their code.
    - `build/work/ex/h/flags.sh <version> <flag>...` switches GCC's own optimizations off one by one. That is how a part of patch 30 was

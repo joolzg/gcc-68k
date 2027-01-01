@@ -3,9 +3,9 @@
 Bugs that we found ourselves in GCC 16.2, so without a number (PR) of GCC's bug list. Bugs that others reported have their
 number at the start of the patches, most of them in `patches/22-fix-known-bugs.patch`.
 
-State: *fixed* = in patch 22, or 23 or 29 where it says so. "Reported" says if GCC knows about it; before a report,
-search their list once more, as it was not searched for these bugs. GCC takes no patches written by an AI, so a report has to be
-in your own words.
+State: *fixed* = in patch 22, or in another one where it says so. "Reported" says if GCC knows about it. Their list was searched on
+1 January 2027. `reports/gcc-bug-reports.md` (only on this computer) has the facts for each report. GCC takes no patches written
+by an AI, so a report has to be in your own words.
 
 Order of work: bugs that affect the 68000 come first, then those of the other CPUs. So the 68000 is also the first in every test.
 
@@ -19,6 +19,10 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 | 2 | `ashrdi_const32_mem`: the scratch register can be the index register of the address that is written after it | `p[i] = *q >> 32;` with `long long` | no, found by reading | fixed | no |
 | 4 | `ashldi_sexthi`: the scratch register can be the address register of the result | `*p = (long long)*q << 32;` with `short *q` | no, found by reading | fixed | no |
 | 5 | `ashldi_sexthi` with `*--p`: the low half is cleared before the source is read, wrong if they overlap | `*--p = (long long)*q << 32;` | no, found by reading | fixed | no |
+| 15 | A 64-bit copy whose destination steps an address register, and whose source uses the same register: the second half is read 4 bytes too far. Related to PR 123853, but it needs no late-combine | `do { *(long long *)d = *(long long *)(d + k); d += 8; } while (--n);` with `char *d; long k;` | yes, 68000 and 68020, `-O1` and up, with reload and LRA | fixed in patch 15 | no |
+| 16 | `x << 32` on the stack is pushed as an argument from the wrong place | `reports/` | yes, 68000, `-O1` | fixed in patch 13 | no |
+| 17 | `combine_reloads` uses a register before it is loaded | `reports/` | yes, 68000, `-O1` | fixed in patch 06 | no |
+| 18 | The compiler crashes in `simplify_subreg` at `-O2` if a volatile variable is in a shift | `a[p & 63] &= (unsigned short)(16u ^ v) >> 8;` | yes, 68000 | fixed in patch 20 | no |
 | 14 | There is no `length` attribute, so every instruction counts as 0 bytes. The limits for copied code in `bb-reorder.cc` and `shrink-wrap.cc` never apply. No wrong programs, but 4 to 7% more code | any large program with `-O2` | yes, 68000 | fixed, with an estimate | no |
 
 ### Software floating point (libgcc), all CPUs without an FPU
@@ -37,7 +41,7 @@ Order of work: bugs that affect the 68000 come first, then those of the other CP
 | # | Bug | Example | Seen to fail | State | Reported |
 |---|---|---|---|---|---|
 | 3 | `fix_truncdfsi2`, `hi2`, `qi2` (68040): the same with the two scratch registers of a conversion to an integer in memory | `p[i] = d;` with `int *p; double d;` | no, found by reading | fixed | no |
-| 13 | 68020 to 68060: clearing bit `n` of a byte in memory, with `n` of 8 or more, clears a bit in the memory **in front of** the byte. The combiner makes a bit-field of it, and `bfclr` takes any position. The byte should stay the same. In the original compiler it is a wrong bit in the byte itself (PR 126121); patch 22 fixed that and so uncovered this one | `*p &= ~(1 << n);` with `unsigned char *p` | yes, 68020, 68040 | fixed in patch 23 | no |
+| 13 | 68020 to 68060: clearing bit `n` of a byte in memory, with `n` of 8 or more, clears a bit in the memory **in front of** the byte. The combiner makes a bit-field of it, and `bfclr` takes any position. The byte should stay the same. In the original compiler it is a wrong bit in the byte itself (PR 126121); patch 22 fixed that and so uncovered this one | `*p &= ~(1 << n);` with `unsigned char *p` | yes, 68020, 68040, and GCC 17 of 27 December 2026 | fixed in patch 23 | no |
 
 ## 3. Not a bug on Linux, but wrong for us
 
