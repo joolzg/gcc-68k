@@ -1,7 +1,7 @@
 # Handover, 2 January 2027
 
 The compiler works and is installed in `toolchain/`, with patches 01 to 34 and 36 to 39 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
-wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, Tempest with all, the other four with 01 to 30. Patches 31 to 33 do not change
+wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, Tempest with all up to 37, the other four with 01 to 30. Patches 31 to 33 do not change
 their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, and 36 one loop each in Asteroids and
 BattleZone, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
 those with `float` or `double`: libgcc is new too.
