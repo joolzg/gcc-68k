@@ -113,11 +113,6 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    - See which of our passes help there too.
    - The pass for known bits runs for the 68020 to 68040 since patch 39, but only for the swap. The rest of it is not measured there.
 
-   **Size compared with clang-68k** (2 January 2027, same source and flags, `build/work/tmp/clangcmp`): clang is 4.6% smaller on Galaga (98,576
-   and 94,080 bytes) and 5.9% on Pheonix, only the C code 7.6% and 16.5%. The 11.8% in its README compares with our compiler of 30
-   December, as its script does not build the gcc side again. Most of it is in a few functions: `exec_opcode` of Pheonix 13,316 and 5,856 bytes,
-   `sound_calculate_step` 2,222 and 1,040. Not looked at yet.
-
    To think about in the future, both seen in `DrawMOB` of Actua Soccer (`Frontend/sprite.c`):
    - An idea of the user: reserve the place for the arguments once in front of a loop, and store them with `move.l %d2,4(%sp)` and
      `move.l %d5,(%sp)`, so that no `lea 12(%sp),%sp` is needed in every round. All arguments have to be stored every time, as the
@@ -126,12 +121,38 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
      about 250 loops with one call, some 210 of them with one to three arguments.
    - `add.l #640,%d4` in a loop as `lea 640(%a2),%a2`, if an address register is free: 8 cycles in place of 16, and 2 bytes shorter.
 
+5. **Smaller code, as clang-68k makes it.** Its code is smaller: 4.6% on Galaga (98,576 and 94,080 bytes) and 5.9% on Pheonix, 7.6% and
+   16.5% if only the C code counts (2 January 2027, same source and flags, `-O2`, `build/work/tmp/clangcmp`). The 11.8% in its README is
+   against our compiler of 30 December: `local/cmp.sh` there does not build the gcc side again, so its speed rows are old too.
+
+   Our instructions are not worse. We copy more code. With `-fno-inline` the C code of Pheonix is 38,570 bytes, clang has 40,194. Two reasons:
+   - **Functions marked `inline`** (`z80.c` of Pheonix: `exec_opcode` 13,316 bytes, clang 5,856). GCC copies them up to
+     `max-inline-insns-single` = 70 at `-O2`. clang-68k was told to copy less.
+   - **Copied blocks in front of jumps with a known answer, "jump threading"** (`sound_calculate_step` of Pheonix: 2,222 bytes, 1,232 without, clang 1,040).
+     All games have this.
+
+   What it costs, compared with `-O2` now. Size is the C code, speed is cycles, + is slower:
+
+   | Flag | Pheonix size | Galaga size | Pheonix play | Galaga step | zlib compress | Doom | CoreMark |
+   |---|--:|--:|--:|--:|--:|--:|--:|
+   | `-fno-thread-jumps` | -3.5% | -2.3% | +0.2% | +0.4% | +0.2% | +1.2% | +12.0% |
+   | `--param=max-jump-thread-duplication-stmts=2` | -3.0% | -1.7% | +0.6% | +0.2% | -0.1% | +0.8% | +5.9% |
+   | `--param=max-inline-insns-single=30` | -4.1% | +0.1% | +4.3% | +0.1% | 0 | +0.4% | 0 |
+   | `--param=max-inline-insns-single=10` | -18.0% | +0.1% | +4.4% | +0.1% | 0 | +2.1% | 0 |
+
+   To do, in this order:
+   - Jump threading: most of the gain is nearly free in the games, but CoreMark shows that some copies are worth it. So not a new limit for all, but find
+     which ones: keep those in loops, and drop those that run once. Look at `tree-ssa-threadupdate.cc`, `tree-ssa-threadbackward.cc`. The sound code is
+     the small example. Nothing of this is in a patch yet.
+   - Inlining: leave the default, as `inline` in the source asks for speed and Pheonix gets 4% slower. Where size matters more, the flag
+     can be given for one file.
+
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
 2. `bash build/work/mkv.sh r40a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
-4. Make a new patch with `FILES=files38 bash build/work/mkpatch.sh 38-name build/work/hdr38` (`files38` is the list of changed files, `hdr38` the
+4. Make a new patch with `FILES=files40 bash build/work/mkpatch.sh 40-name build/work/hdr40` (`files40` is the list of changed files, `hdr40` the
    text at the start). It has to print `different: 0`. By hand: `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
 5. Ask the user before you install (`bench/rebuild.sh`), commit, push or rebuild the games. Other sessions build the games with
