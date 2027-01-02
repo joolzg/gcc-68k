@@ -67,6 +67,7 @@ Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 | 37 | `tab[i]` with a 16 bit index on the 68000 and 68010: one `muls.w` in place of shifts and additions of 32 bits where that is faster, for about 320 of 418 sizes of a structure, up to 68 cycles. With `-Os` where it is at least 6 bytes smaller: Doom is 308 bytes smaller, Linux 416. Hardly changes the speed of the games, CoreMark and zlib |
 | 38 | libgcc for the 68020 and up, with and without FPU. Programs for an FPU got wrong numbers from the only one that there was, and 64 bit divisions are faster now |
 | 39 | No `clr.w` before the `swap` in `(x >> 16) & mask` if the mask has at most 16 bits |
+| 40 | No copies of code to save a jump ("jump threading") on paths that GCC expects in less than 15% of the calls of a function. The C code of the games is 1.3% smaller, zlib 1.6%, Doom 0.8%. Just as fast, except Galaga: 0.6% slower |
 
 `patches/unused/` has patches that work but are not worth it yet. `build.sh` does not apply them.
 

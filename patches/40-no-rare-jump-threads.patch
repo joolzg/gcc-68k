@@ -1,0 +1,111 @@
+No jump threading for paths that run rarely.
+
+When GCC knows the answer of a later test on one path, it copies the code in
+between, to jump straight to the right place ("jump threading").  At -O2 it did
+that for up to 15 statements (7 insns in the backward threader) everywhere,
+also where the saved jump hardly ever runs.  Now a path that is entered in less
+than 15% of the calls of the function, by GCC's own estimate, is only threaded
+if nothing has to be copied.
+
+--param=jump-thread-rare-percent=0 switches it off, and
+--param=jump-thread-rare-stmts=N allows N statements on such a path.
+
+--- a/gcc/params.opt
++++ b/gcc/params.opt
+@@ -674,6 +674,14 @@
+ Common Joined UInteger Var(param_max_iterations_to_track) Init(1000) Param Optimization
+ Bound on the number of iterations the brute force # of iterations analysis algorithm evaluates.
+ 
++-param=jump-thread-rare-percent=
++Common Joined UInteger Var(param_jump_thread_rare_percent) Init(15) Param Optimization
++Jump threads that are entered less often than this percentage of the calls of the function count as rare.
++
++-param=jump-thread-rare-stmts=
++Common Joined UInteger Var(param_jump_thread_rare_stmts) Init(0) Param Optimization
++Maximum number of statements to copy for a rare jump thread.
++
+ -param=max-jump-thread-duplication-stmts=
+ Common Joined UInteger Var(param_max_jump_thread_duplication_stmts) Init(15) Param Optimization
+ Maximum number of statements allowed in a block that needs to be duplicated when threading jumps.
+--- a/gcc/tree-ssa-threadbackward.cc
++++ b/gcc/tree-ssa-threadbackward.cc
+@@ -851,6 +851,17 @@
+       return false;
+     }
+ 
++  /* A path that runs rarely has to be nearly free.  */
++  if (m_n_insns * param_fsm_scale_path_stmts > param_jump_thread_rare_stmts
++      && rare_jump_thread_p (find_edge (m_path[m_path.length () - 1],
++					m_path[m_path.length () - 2])))
++    {
++      if (dump_file && (dump_flags & TDF_DETAILS))
++	fprintf (dump_file,
++		 "  FAIL: Runs rarely and would copy too many statements.\n");
++      return false;
++    }
++
+   /* When there is a multi-way branch on the path, then threading can
+      explode the CFG due to duplicating the edges for that multi-way
+      branch.  So like above, only allow a multi-way branch on the path
+--- a/gcc/tree-ssa-threadedge.cc
++++ b/gcc/tree-ssa-threadedge.cc
+@@ -33,6 +33,7 @@
+ #include "tree-ssa-threadupdate.h"
+ #include "tree-ssa-scopedtables.h"
+ #include "tree-ssa-threadedge.h"
++#include "sreal.h"
+ #include "gimple-fold.h"
+ #include "cfganal.h"
+ #include "alloc-pool.h"
+@@ -195,6 +196,20 @@
+   return t;
+ }
+ 
++/* Return true if a jump thread that starts with edge E runs so rarely that
++   the jump it saves isn't worth a copy of the code.  */
++
++bool
++rare_jump_thread_p (edge e)
++{
++  if (!param_jump_thread_rare_percent)
++    return false;
++  bool known;
++  sreal freq = e->count ().to_sreal_scale (ENTRY_BLOCK_PTR_FOR_FN (cfun)->count,
++					   &known);
++  return known && freq * 100 < param_jump_thread_rare_percent;
++}
++
+ /* Try to simplify each statement in E->dest, ultimately leading to
+    a simplification of the COND_EXPR at the end of E->dest.
+ 
+@@ -220,6 +235,10 @@
+   int max_stmt_count;
+ 
+   max_stmt_count = param_max_jump_thread_duplication_stmts;
++  /* One more, as the jump at the end is counted but not copied.  */
++  if (rare_jump_thread_p (e))
++    max_stmt_count = MIN (max_stmt_count, param_jump_thread_rare_stmts + 1);
++  const int first_max_stmt_count = max_stmt_count;
+ 
+   /* Walk through each statement in the block recording equivalences
+      we discover.  Note any equivalences we discover are context
+@@ -263,8 +282,7 @@
+ 	  /* If any of the stmts in the PATH's dests are going to be
+ 	     killed due to threading, grow the max count
+ 	     accordingly.  */
+-	  if (max_stmt_count
+-	      == param_max_jump_thread_duplication_stmts)
++	  if (max_stmt_count == first_max_stmt_count)
+ 	    {
+ 	      max_stmt_count += estimate_threading_killed_stmts (e->dest);
+ 	      if (dump_file)
+--- a/gcc/tree-ssa-threadedge.h
++++ b/gcc/tree-ssa-threadedge.h
+@@ -116,6 +116,7 @@
+   jt_state *m_state;
+ };
+ 
++extern bool rare_jump_thread_p (edge);
+ extern void propagate_threaded_block_debug_into (basic_block, basic_block);
+ extern bool single_succ_to_potentially_threadable_block (basic_block);
+ 
