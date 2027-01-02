@@ -126,16 +126,26 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
      about 250 loops with one call, some 210 of them with one to three arguments.
    - `add.l #640,%d4` in a loop as `lea 640(%a2),%a2`, if an address register is free: 8 cycles in place of 16, and 2 bytes shorter.
 
-5. **Smaller code, as clang-68k makes it.** Its code was 4.6% smaller on Galaga (98,576 and 94,080 bytes) and 5.9% on Pheonix, 7.6% and
-   16.5% if only the C code counts (2 January 2027 with patch 39, same source and flags, `-O2`, `build/work/tmp/clangcmp`). The 11.8% in its
-   README is against our compiler of 30 December: `local/cmp.sh` there does not build the gcc side again, so its speed rows are old too.
+5. **Smaller code, as clang-68k makes it.** Its code is still smaller. 2 January 2027 with patch 40 and the clang of that day, both built new from
+   the same source, `-O2`, in bytes (`build/work/tmp/clangcmp/n40`):
 
-   Our instructions are not worse. We copy more code. With `-fno-inline` the C code of Pheonix is 38,570 bytes, clang has 40,194. Two reasons:
+   | | Ours | clang | Difference | With patch 39 |
+   |---|--:|--:|--:|--:|
+   | Galaga, whole program | 97,816 | 93,552 | -4.4% | -4.6% |
+   | Galaga, C code | 55,418 | 51,366 | -7.3% | -7.6% |
+   | Pheonix, whole program | 71,900 | 68,168 | -5.2% | -5.9% |
+   | Pheonix, C code | 24,776 | 21,088 | -14.9% | -16.5% |
+
+   `local/cmp.sh` of clang-68k does not build the gcc side again, so look at its date before you believe its numbers.
+
+   Our instructions are not worse. We copy more code. With `-fno-inline` the C code of Pheonix is 38,570 bytes, clang has 40,194. Four reasons:
    - **Copied blocks in front of jumps with a known answer, "jump threading".** Patch 40 takes a part of it away, see below.
    - **Functions marked `inline`** (`z80.c` of Pheonix: `exec_opcode` 13,316 bytes, clang 5,856). GCC copies them up to
      `max-inline-insns-single` = 70 at `-O2`. clang-68k was told to copy less. With 30 Pheonix is 4.1% smaller and 4.3% slower, with 10
      18% smaller and 4.4% slower. Leave the default, as `inline` in the source asks for speed. Where size matters more, the flag can be given
      for one file.
+   - **Small functions that GCC inlines by itself**, up to `max-inline-insns-auto` = 15. See the table below.
+   - **The order of the blocks** (`-freorder-blocks`), the largest one, see below.
 
    **Patch 40** makes no copy on a path that runs in less than 15% of the calls of the function, as far as GCC can estimate. Compared with patch 39:
 
@@ -155,7 +165,29 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
    - `--param=max-jump-thread-duplication-stmts=11` together with 20% makes the games 2.1% smaller, but Doom 0.26% slower. Not in use.
    - With `-Os` nothing is gained: the code of Linux is 156 bytes larger, of 1.1 million.
 
-   Still open: compare the sizes with clang again, and look at what makes up the rest.
+   **The last two reasons** were found in `galaga_c_cpu1.c`, the largest difference (30,234 and 27,702 bytes, 9,566 and 7,976 instructions).
+   Each of them alone is more than that difference: 3,088 bytes for the order of the blocks, 2,582 for `max-inline-insns-auto=5`. Compared with
+   patch 40, size is the C code of five games, + is slower:
+
+   | Flag | Size | Galaga step | Pheonix play | zlib compress | decompress | Doom | CoreMark |
+   |---|--:|--:|--:|--:|--:|--:|--:|
+   | `-fno-reorder-blocks` | -7.9% | +0.5% | +0.6% | +0.3% | +1.0% | +0.5% | +1.7% |
+   | `-freorder-blocks-algorithm=simple` | -6.7% | +0.9% | | +0.8% | +2.9% | +0.3% | +0.6% |
+   | `--param=max-grow-copy-bb-insns=2` | -2.7% | +0.4% | | +0.4% | +0.6% | +0.2% | +1.9% |
+   | `--param=max-grow-copy-bb-insns=4` | -1.3% | +0.1% | -0.6% | +0.1% | +0.6% | 0 | 0 |
+   | `--param=max-inline-insns-auto=10` | -3.1% | +1.8% | | 0 | 0 | +0.5% | +0.9% |
+   | `--param=max-inline-insns-auto=5` | -5.7% | +2.9% | | 0 | 0 | +0.5% | +3.2% |
+   | `-fno-inline-small-functions` | -6.9% | +3.7% | | 0 | 0 | +6.7% | +5.9% |
+
+   With `-fno-reorder-blocks` the whole of Galaga is 92,696 bytes, less than clang, and Pheonix 70,124. Inlining costs too much speed
+   to touch. **The order of the blocks is the one to work on:**
+   - GCC puts blocks that it expects to run rarely at the end of the function. They need a `bra.w` back, and the jump to them is long:
+     `galaga_c_cpu1.c` has 685 long branches, 269 without the pass, clang 395.
+   - On a 68000 that is often not even faster: a `bcc.w` that is not taken takes 12 cycles, a `bcc.s` that is taken 10, one that is not taken 8. So
+     to jump over a small block is better than to move it far away. GCC does not know this.
+   - It also copies blocks of up to `max-grow-copy-bb-insns` = 8 jumps to save a `bra`. 4 is enough, the next step that is nearly free.
+   - But the pass is good for loops: without it all programs are slower. So keep that, and do not move small blocks outside the loops.
+     Look at `bb-reorder.cc`, `find_traces` and `copy_bb_p`. Could be smaller and faster at the same time, not tried yet.
 
 ## Changing the compiler
 
