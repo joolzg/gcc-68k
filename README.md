@@ -9,20 +9,20 @@ Builds `m68k-linux-gnu-gcc` 16.2.0 (C and C++) with optimizations for the 68000,
 ## What it brings
 
 Compared with the original GCC 16.2.0 (with patches 01 and 02, it does not work for a 68000 without them), at `-O2`, measured on
-1 January 2027 with patches 01 to 34. Cycles on an emulated 68000 without the wait states of the ST, only Galaga has them.
+2 January 2027 with patches 01 to 34 and 36 to 40. Cycles on an emulated 68000 without the wait states of the ST, only Galaga has them.
 
 | Program | Original, cycles | Ours, cycles | Time | Original, bytes | Ours, bytes | Size |
 |---|--:|--:|--:|--:|--:|--:|
-| zlib, compressing 100,000 bytes | 229,460,122 | 179,134,594 | -22% | 53,981 | 49,925 | -8% |
-| zlib, decompressing them | 21,417,646 | 18,697,012 | -13% | | | |
+| zlib, compressing 100,000 bytes | 229,460,122 | 179,134,550 | -22% | 53,981 | 49,141 | -9% |
+| zlib, decompressing them | 21,417,646 | 18,697,440 | -13% | | | |
 | Sound of BattleZone | 3,560 | 2,811 | -21% | | | |
-| CoreMark, 10 rounds | 32,646,592 | 27,408,824 | -16% | 13,000 | 10,874 | -16% |
-| Doom8088ST, 128 pictures | 393,302,534 | 326,306,002 | -17% | 149,142 | 138,312 | -7% |
-| Pheonix, C code per step | 12,066 | 10,244 | -15% | 63,172 | 52,780 | -16% |
-| Galaga, C code per step | 59,280 | 53,054 | -11% | 68,534 | 53,864 | -21% |
+| CoreMark, 10 rounds | 32,646,592 | 27,408,504 | -16% | 13,000 | 10,776 | -17% |
+| Doom8088ST, 128 pictures | 393,302,534 | 326,405,812 | -17% | 149,142 | 137,138 | -8% |
+| Pheonix, C code per step | 12,066 | 10,245 | -15% | 63,172 | 51,984 | -18% |
+| Galaga, C code per step | 59,280 | 53,438 | -10% | 68,534 | 53,162 | -22% |
 
-The slowest step of Pheonix went from 216,456 to 144,758 cycles. The C code of Tempest is 13% smaller, of BattleZone 12%, of
-Asteroids 9%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
+The slowest step of Pheonix went from 216,456 to 144,760 cycles. The C code of Tempest is 15% smaller, of BattleZone 13%, of
+Asteroids 10%, and Linux 7.3.5 for the ST 11% at `-O2` and 4% at `-Os`.
 
 ## The patches
 

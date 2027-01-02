@@ -1,6 +1,6 @@
 # Handover, 2 January 2027
 
-The compiler works and is installed in `toolchain/`, with patches 01 to 34 and 36 to 39 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
+The compiler works and is installed in `toolchain/`, with patches 01 to 34 and 36 to 40 (35 is not in use, see `patches/unused/`). Patches 15 to 17, 22, 23 and 31 to 33 fix
 wrong-code bugs of GCC itself. Galaga is built with patches 01 to 32, Tempest with all up to 37, the other four with 01 to 30. Patches 31 to 33 do not change
 their code. Patch 34 changes a little in Galaga, Pheonix, BattleZone and Tempest, and 36 one loop each in Asteroids and
 BattleZone, but no speed that is worth a new build. Programs that use an FPU have to be built again (patch 33). Other programs should be built again, mainly
@@ -14,6 +14,9 @@ Patches 38 and 39 change nothing in the code of the six games, also not in their
 some functions gave wrong numbers, `(double)x` with a 64 bit `x` for example (see BUGS.md). Give the CPU option when linking too. Actua
 Soccer for the TT and the Amiga gets about 6% faster by a new build, which is not made yet.
 
+Patch 40 makes code smaller and changes files in all six games. None is built again with it: it brings 1 to 2% less C code and no speed, and
+Galaga would get 0.6% slower.
+
 [README.md](README.md) has what each patch does, how to build, and the scripts in `bench/`. This file has the rest: where
 things stand, what is open, and what went wrong before.
 
@@ -23,12 +26,12 @@ Cycles on an emulated 68000 without the wait states of the ST, at `-O2`. Fewer i
 
 | Program | Our GCC | Original GCC | Difference | rg-cc 0.12.59 | Difference |
 |---|--:|--:|--:|--:|--:|
-| CoreMark, 10 rounds | 27,408,824 | 32,646,592 | -16.0% | 31,154,728 | -12.0% |
-| zlib, compressing 100,000 bytes | 179,134,594 | 229,460,122 | -21.9% | 240,130,052 | -25.4% |
-| zlib, decompressing them | 18,697,012 | 21,417,646 | -12.7% | 21,459,252 | -12.9% |
-| Doom8088ST, 128 pictures | 326,306,002 | 393,302,534 | -17.0% | 378,977,356 | -13.9% |
+| CoreMark, 10 rounds | 27,408,504 | 32,646,592 | -16.0% | 31,154,728 | -12.0% |
+| zlib, compressing 100,000 bytes | 179,134,550 | 229,460,122 | -21.9% | 240,130,052 | -25.4% |
+| zlib, decompressing them | 18,697,440 | 21,417,646 | -12.7% | 21,459,252 | -12.9% |
+| Doom8088ST, 128 pictures | 326,405,812 | 393,302,534 | -17.0% | 378,977,356 | -13.9% |
 
-In the games: the C code of Galaga takes about 53,100 cycles per game step (59,279 with the original GCC), Pheonix 10,042 to 10,244
+In the games: the C code of Galaga takes about 53,400 cycles per game step (59,279 with the original GCC), Pheonix 10,043 to 10,245
 (11,785 to 12,066), the sound of BattleZone 2,811 (3,560). [README.md](README.md) has the sizes too. To measure the original again, use
 the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/opt/orig/`; `opt/inst/` is the installed compiler.
 
@@ -108,6 +111,8 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
      | TT | 214.9 | 205.4 | 198.7 | 193.6 |
      | Amiga | 216.4 | 206.8 | 200.4 | 194.5 |
 
+     Patch 40: 193.6 and 195.1, and the program is about 6,000 bytes smaller. Last picture the same.
+
    - `ground` (drawing the pitch) is still 30% of it.
    - Next: the sum of two 64 bit products goes through address registers for nothing (`addobjy`, `addobjfc`, `addobjnc`), about 1% (estimated).
    - See which of our passes help there too.
@@ -121,38 +126,43 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
      about 250 loops with one call, some 210 of them with one to three arguments.
    - `add.l #640,%d4` in a loop as `lea 640(%a2),%a2`, if an address register is free: 8 cycles in place of 16, and 2 bytes shorter.
 
-5. **Smaller code, as clang-68k makes it.** Its code is smaller: 4.6% on Galaga (98,576 and 94,080 bytes) and 5.9% on Pheonix, 7.6% and
-   16.5% if only the C code counts (2 January 2027, same source and flags, `-O2`, `build/work/tmp/clangcmp`). The 11.8% in its README is
-   against our compiler of 30 December: `local/cmp.sh` there does not build the gcc side again, so its speed rows are old too.
+5. **Smaller code, as clang-68k makes it.** Its code was 4.6% smaller on Galaga (98,576 and 94,080 bytes) and 5.9% on Pheonix, 7.6% and
+   16.5% if only the C code counts (2 January 2027 with patch 39, same source and flags, `-O2`, `build/work/tmp/clangcmp`). The 11.8% in its
+   README is against our compiler of 30 December: `local/cmp.sh` there does not build the gcc side again, so its speed rows are old too.
 
    Our instructions are not worse. We copy more code. With `-fno-inline` the C code of Pheonix is 38,570 bytes, clang has 40,194. Two reasons:
+   - **Copied blocks in front of jumps with a known answer, "jump threading".** Patch 40 takes a part of it away, see below.
    - **Functions marked `inline`** (`z80.c` of Pheonix: `exec_opcode` 13,316 bytes, clang 5,856). GCC copies them up to
-     `max-inline-insns-single` = 70 at `-O2`. clang-68k was told to copy less.
-   - **Copied blocks in front of jumps with a known answer, "jump threading"** (`sound_calculate_step` of Pheonix: 2,222 bytes, 1,232 without, clang 1,040).
-     All games have this.
+     `max-inline-insns-single` = 70 at `-O2`. clang-68k was told to copy less. With 30 Pheonix is 4.1% smaller and 4.3% slower, with 10
+     18% smaller and 4.4% slower. Leave the default, as `inline` in the source asks for speed. Where size matters more, the flag can be given
+     for one file.
 
-   What it costs, compared with `-O2` now. Size is the C code, speed is cycles, + is slower:
+   **Patch 40** makes no copy on a path that runs in less than 15% of the calls of the function, as far as GCC can estimate. Compared with patch 39:
 
-   | Flag | Pheonix size | Galaga size | Pheonix play | Galaga step | zlib compress | Doom | CoreMark |
-   |---|--:|--:|--:|--:|--:|--:|--:|
-   | `-fno-thread-jumps` | -3.5% | -2.3% | +0.2% | +0.4% | +0.2% | +1.2% | +12.0% |
-   | `--param=max-jump-thread-duplication-stmts=2` | -3.0% | -1.7% | +0.6% | +0.2% | -0.1% | +0.8% | +5.9% |
-   | `--param=max-inline-insns-single=30` | -4.1% | +0.1% | +4.3% | +0.1% | 0 | +0.4% | 0 |
-   | `--param=max-inline-insns-single=10` | -18.0% | +0.1% | +4.4% | +0.1% | 0 | +2.1% | 0 |
+   | | Pheonix | Galaga | Asteroids | BattleZone | Tempest | zlib | Doom | CoreMark |
+   |---|--:|--:|--:|--:|--:|--:|--:|--:|
+   | Size (games: C code) | -1.5% | -1.2% | -1.1% | -1.3% | -1.4% | -1.6% | -0.8% | -0.9% |
+   | Cycles | 0 | +0.6% | | sound 0 | | 0 | 0 | 0 |
+   | Size without any jump threading | -3.4% | -2.3% | -5.2% | -5.9% | -5.4% | | | -6.5% |
 
-   To do, in this order:
-   - Jump threading: most of the gain is nearly free in the games, but CoreMark shows that some copies are worth it. So not a new limit for all, but find
-     which ones: keep those in loops, and drop those that run once. Look at `tree-ssa-threadupdate.cc`, `tree-ssa-threadbackward.cc`. The sound code is
-     the small example. Nothing of this is in a patch yet.
-   - Inlining: leave the default, as `inline` in the source asks for speed and Pheonix gets 4% slower. Where size matters more, the flag
-     can be given for one file.
+   `sound_calculate_step` of Pheonix is 1,618 bytes now, it was 2,222. clang has 1,040. What was learned:
+   - Dropping the copies outside loops (the first idea) makes CoreMark 9% slower. Its good ones run about once per call.
+   - Between 20% and 25% CoreMark gets 6% slower at once. 20% makes the five games 1.6% smaller and not 1.3%, but is close to that edge. To try
+     others: `--param=jump-thread-rare-percent=` and `--param=jump-thread-rare-stmts=`. `build/work/tmp/jt/mkset.sh` makes a trial
+     compiler with such a setting, `sz.sh` there measures the sizes and CoreMark, 15 settings in about a minute.
+   - The loss of Galaga is in `cpu2_interrupt`, one very large function: as many jumps as before, but more values on the stack. Small changes of
+     any limit move it by up to 2%, in both directions. Every setting from 5% up has this loss.
+   - `--param=max-jump-thread-duplication-stmts=11` together with 20% makes the games 2.1% smaller, but Doom 0.26% slower. Not in use.
+   - With `-Os` nothing is gained: the code of Linux is 156 bytes larger, of 1.1 million.
+
+   Still open: compare the sizes with clang again, and look at what makes up the rest.
 
 ## Changing the compiler
 
 1. Edit `src/gcc-16.2.0`. It is not in git, so **a change that is not in `patches/` is lost** when `src/` is made again.
-2. `bash build/work/mkv.sh r40a` makes a trial compiler, without touching the installed one.
+2. `bash build/work/mkv.sh r41a` makes a trial compiler, without touching the installed one.
 3. Test it (next section).
-4. Make a new patch with `FILES=files40 bash build/work/mkpatch.sh 40-name build/work/hdr40` (`files40` is the list of changed files, `hdr40` the
+4. Make a new patch with `FILES=files41 bash build/work/mkpatch.sh 41-name build/work/hdr41` (`files41` is the list of changed files, `hdr41` the
    text at the start). It has to print `different: 0`. By hand: `diff -u` against the source with all earlier patches. Apply all patches to a clean copy of
    `build/upstream/gcc-16.2.0` and compare it with `src/`. Add a line to the table in the README.
 5. Ask the user before you install (`bench/rebuild.sh`), commit, push or rebuild the games. Other sessions build the games with
@@ -160,39 +170,39 @@ the label `orig` for `gal.sh`, `cmpc.sh` and `bp.sh` with `-B` of `build/work/op
 
 ## Tests
 
-`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r38a` in it is
-the installed compiler, with patches 01 to 34 and 36 to 39, to compare with (the files differ, as it was built in another folder, but not the
-code that it makes). The one before is in `backup37`, its build folder in `gcc37-build`. Linux was last booted with `r38a`, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
+`build/work` has the setup for real programs and games. It is not in git and only on this computer. `r40b` in it is
+the installed compiler, with patches 01 to 34 and 36 to 40, to compare with. The one before is in `backup39`,
+the one before that in `backup37`, with its build folder in `gcc37-build`. Linux was last booted with `r40b`, its own tests last ran with `r30k` (01 to 30). The results are in `ex/repos/`.
 The user wants at most 4 cores in use for tests, all of them
-together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r40a`:
+together: put `taskset -c 0-3` in front, and use `JOBS=4` or less. For a trial compiler `r41a`:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/fullchk.sh r40a r38a 1700000` | **All of the checks below**, on 4 cores, results in `build/work/cr40a`. Use a new seed every time |
-| `bash build/work/chk.sh r40a r38a 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
-| `cd build/work; bash opt/gal.sh r40a -B$PWD/opt/r40a/` | Galaga in Hatari. `galdyn/r40a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
-| `bash build/work/snd/cmpc.sh r40a -B$PWD/build/work/opt/r40a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
-| `cd build/work/rgcc; python3 -I allasm.py r40a` | Code of all games in `as/r40a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r38a` to see if a change affects the games |
-| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup37` | Which files of the games get other code from the installed compiler than from the one in `backup37`. All six games with their TT and Falcon versions, so it shows which to build again |
+| `bash build/work/fullchk.sh r41a r40b 2500000` | **All of the checks below**, on 4 cores, results in `build/work/cr41a`. Use a new seed every time |
+| `bash build/work/chk.sh r41a r40b 500 80` | CoreMark, zlib and Doom, and 80 random programs from seed 500 |
+| `cd build/work; bash opt/gal.sh r41a -B$PWD/opt/r41a/` | Galaga in Hatari. `galdyn/r41a/z80.bin` has to be the same as `galdyn/r8b/z80.bin` |
+| `bash build/work/snd/cmpc.sh r41a -B$PWD/build/work/opt/r41a/` | Sound of BattleZone, all C code, Pheonix with three seeds. Prints DIFFERENT if it plays differently |
+| `cd build/work/rgcc; python3 -I allasm.py r41a` | Code of all games in `as/r41a`. Use it with `bench/restored.py`, and `diff -rq` it with `as/r40b` to see if a change affects the games |
+| `PATH=$PWD/toolchain/bin:$PATH python3 -I build/work/cmpgames.py backup39` | Which files of the games get other code from the installed compiler than from the one in `backup39`. All six games with their TT and Falcon versions, so it shows which to build again |
 | `bash bench/copytest.sh <gcc> build/baseline/bin/m68k-linux-gnu-gcc` | Copies that test the value (patch 36). 0 wrong, and not 0 copies. Not in `fullchk.sh` |
-| `python3 -I build/work/overlap.py build/work/rgcc/as/r40a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
-| `bash build/work/pr/run.sh r40a $PWD/build/work/opt/w40a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
+| `python3 -I build/work/overlap.py build/work/rgcc/as/r41a/*.s` | Instructions with the bug of patch 15. Those with the stack pointer are normal pushes |
+| `bash build/work/pr/run.sh r41a $PWD/build/work/opt/w41a/m68k-linux-gnu-gcc` | The examples of patches 15 and 16. All 14 have to be right |
 | `cd build/work/ex/h; bash bp.sh doom rgn -O2` | The same programs with rg-cc |
 | `bench/linux.sh`, see its start | Linux 7.3.5 with 453 files at `-Os`, and with its own tests at `-O2` and `-Os`: 243 test results in `test`, 791 in `test2`. Compare with `build/baseline`, with `test2` both give 789 ok and 2 not ok, because of the configuration. Up to half an hour each |
 | `bash build/work/pr/new/ft.sh <gcc> 5000 100 <label>` | 100 programs of `fuzztypes.py` at five settings, much faster than `fuzz.sh`. `ftred.py` there makes a failing one smaller |
 | `cd build/work/pr/new; bash swrun.sh <gcc> 1 50` | Programs with big `switch` tables. Prints errors of the assembler (PR 104028) |
-| `bash build/work/pr/new/up16/all.sh r40a=$PWD/build/work/opt/w40a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
+| `bash build/work/pr/new/up16/all.sh r41a=$PWD/build/work/opt/w41a` | The tests of the bugs in patch 32, on a 68000. `004_pr126153.c` and `009_pr127377.c` are not made for this CPU and always BAD |
 
 For a change that is not only for the 68000 there are the tests in `bench/cpu/`, for 13 kinds of CPU:
 
 | Command | What it shows |
 |---|---|
-| `bash build/work/cpuchk.sh r40a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
+| `bash build/work/cpuchk.sh r41a` | Compiles libgcc for every CPU, then runs the fixed bugs, exact floating point and the examples from GCC's list. 15 minutes |
 | `bash bench/cpu/shipped.sh <gcc>` | The library that the compiler chooses itself, on every CPU. `cpuchk.sh` makes its own for each CPU, so it does not see if the installed ones are wrong. Not in `cpuchk.sh` |
-| `GEN=fuzzswap.py CPUS="68020 68030f 68040 68060 2040" bash bench/cpu/fuzzfpu.sh <gcc> build/work/cpu-r40a 52000 60` | Random programs with `(x >> 16) & mask` on these CPUs (patch 39) |
-| `bash build/work/cpu3.sh r40a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
+| `GEN=fuzzswap.py CPUS="68020 68030f 68040 68060 2040" bash bench/cpu/fuzzfpu.sh <gcc> build/work/cpu-r41a 52000 60` | Random programs with `(x >> 16) & mask` on these CPUs (patch 39) |
+| `bash build/work/cpu3.sh r41a` | The execute tests of GCC on every CPU, several hours. Run `cpuchk.sh` first. Only the three FPU tests of section 4 of BUGS.md may fail |
 
-`build/work/opt/w40a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
+`build/work/opt/w41a/m68k-linux-gnu-gcc` is the trial compiler for the scripts in `bench/`. The result of `torture.sh` has to be the
 same as in `build/work/t6`: 19 to 24 tests fail there with every version. Run it at `-O2`, `-O3` and `-Os`, each with
 `-fomit-frame-pointer`.
 
@@ -271,7 +281,8 @@ To go back, `build/work/` has older compilers. The number is that of the last pa
 
 | Folder | Has the patches |
 |---|---|
-| `backup37` | 01 to 34 and 36 |
+| `backup39` | 01 to 34 and 36 to 39, all five libraries in `lib` |
+| `backup37`, `backup36` | 01 to 34 and 36, 37; 01 to 34 and 36 |
 | `backup34`, `backup33`, `backup32`, `backup30` | 01 to 34, 33, 32, 30 |
 | `backup29`, `backup28`, `backup27`, `backup26` | 01 to 29, 28, 27, 26 |
 | `backup24` | 01 to 24 |
